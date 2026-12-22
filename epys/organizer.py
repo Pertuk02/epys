@@ -206,7 +206,8 @@ class Analyzer:
 
     def known(self) -> set[str]:
         if self._known is None:
-            self._known = set(self.store.sent_to(self.me()))
+            # chi hai scritto tu, tranne gli indirizzi automatici (disiscrizioni, assistenza, abuse@...)
+            self._known = {a for a in self.store.sent_to(self.me()) if not rules.is_service(a)}
         return self._known
 
     def analyze(self, m: dict, me: set[str], known: set[str], user_rules: list[dict],
@@ -246,7 +247,12 @@ class Analyzer:
         me, known = self.me(), self.known()
         user_rules, overrides = self.org.rules(), self.org.overrides()
         boxes = {a["id"]: a["address"] for a in self.store.accounts()}
-        out = [self.analyze(m, me, known, user_rules, overrides, boxes.get(m["account"], "")) for m in batch]
+        mine = set()                                   # conversazioni in cui hai scritto anche tu
+        if me:
+            q = ",".join("?" * len(me))
+            mine = set(self.store.query(f"SELECT DISTINCT account, thread FROM message WHERE lower(from_addr) IN ({q})", list(me)))
+        out = [self.analyze(dict(m, participated=(m["account"], m["thread"]) in mine), me, known, user_rules, overrides,
+                            boxes.get(m["account"], "")) for m in batch]
         self.store.save_analysis(out)
         return len(out)
 

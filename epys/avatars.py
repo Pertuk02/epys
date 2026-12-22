@@ -41,7 +41,8 @@ PERSONAL = {
 SECOND_LEVEL = {"co", "com", "ac", "gov", "edu", "org", "net", "or", "ne", "go"}
 LOGO_OK_DAYS, LOGO_NONE_DAYS = 60, 14
 IMG_MAX, PAGE_MAX = 200_000, 600_000
-UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Epys"
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
+LOGO_V = 2              # cambiandolo si riprovano i domini rimasti senza logo
 
 
 def org_domain(domain: str) -> str:
@@ -88,7 +89,8 @@ def http_get(url: str, limit: int, headers: dict | None = None, timeout: float =
     """(url finale, content-type, byte) — solo https, al massimo `limit` byte."""
     if not url.lower().startswith("https://"):
         raise ValueError("solo https")
-    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "*/*", **(headers or {})})
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "text/html,image/*,*/*;q=0.8",
+                                              "Accept-Language": "it-IT,it;q=0.9,en;q=0.8", **(headers or {})})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         if not r.geturl().lower().startswith("https://"):
             raise ValueError("redirect non https")
@@ -232,7 +234,7 @@ class Avatars:
             de = self.index.get(dk)
         if de is not None:
             age = (time.time() - de.get("t", 0)) / 86400
-            if age > (LOGO_OK_DAYS if de.get("f") else LOGO_NONE_DAYS):
+            if age > (LOGO_OK_DAYS if de.get("f") else LOGO_NONE_DAYS) or (not de.get("f") and de.get("v", 1) < LOGO_V):
                 self._want(dk, addr)
             uri = self._uri(dk)
             return {"u": uri, "k": "logo" if uri else ""}
@@ -253,13 +255,13 @@ class Avatars:
             try:
                 if key.startswith("d:"):
                     data, mime = self._fetch_logo(key[2:])
-                    self._store(key, data, mime)
+                    self._store(key, data, mime, v=LOGO_V)
                 else:
                     self._fetch_photo(key)
             except Exception:  # noqa: BLE001 - un logo che non arriva non deve fermare nulla
                 log.debug("avatar %s non trovato", key, exc_info=True)
                 if key.startswith("d:"):
-                    self._store(key, None)
+                    self._store(key, None, v=LOGO_V)
             with self.lock:
                 addrs = self.pending.pop(key, set())
             if addrs and self.enabled():
@@ -286,16 +288,28 @@ class Avatars:
                     got = self._image(m.group(1))
                     if got and got[1] == "image/svg+xml":
                         return got
+        tried = set()
         for site in (f"https://{org}/", f"https://www.{org}/"):
             try:
                 final, ctype, page = self.get(site, PAGE_MAX)
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001 - sito che rifiuta i programmi: restano le icone note (sotto)
                 continue
             for u in icon_candidates(page.decode("utf-8", "replace"), final) + [urllib.parse.urljoin(final, "/favicon.ico")]:
+                if u in tried:
+                    continue
+                tried.add(u)
                 got = self._image(u)
                 if got:
                     return got
             break
+        for base in (f"https://{org}", f"https://www.{org}"):     # anche se la pagina non si apre
+            for path in ("/apple-touch-icon.png", "/favicon.ico"):
+                u = base + path
+                if u not in tried:
+                    tried.add(u)
+                    got = self._image(u)
+                    if got:
+                        return got
         return None, ""
 
     # ------------------------------------------------------------------ foto (tu e i tuoi contatti)

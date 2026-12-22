@@ -8,7 +8,7 @@ from __future__ import annotations
 import re
 from datetime import date, timedelta
 
-VERSION = 1             # cambiandolo, tutte le email vengono rianalizzate
+VERSION = 2             # cambiandolo, tutte le email vengono rianalizzate
 
 # --------------------------------------------------------------------------------------------- testo nuovo
 _CITA = re.compile(
@@ -43,10 +43,19 @@ def telefoni(corpo: str) -> list[str]:
 
 # --------------------------------------------------------------------------------------------- tipo dell'email
 NOREPLY = re.compile(r"(?:^|[._-])(?:no-?reply|do-?not-?reply|notifications?|notify|alerts?|mailer-daemon|"
-                     r"postmaster|bounces?|automated|system|info|news(?:letter)?|marketing|promo)(?:[._+-]|@)", re.I)
+                     r"postmaster|bounces?|automated|system|info|news(?:letter)?|marketing|promo|hello|hi|team|"
+                     r"announcements?|confirm(?:ation)?|service|support|assistenza|customer(?:care|service)?|"
+                     r"kundendienst|billing|orders?|account|accounts|security|updates?|digest|community|"
+                     r"members?|welcome|contact|feedback|reply|mailer|post|sales|shop|store)(?:[._+-]|@)", re.I)
+# sottodomini da invii di massa: hello@news.railway.app, hello@announcement.deliveroo.it, temu@consumer.temu.com
+MASS_SUB = re.compile(r"@(?:[\w-]+\.)*(?:news|newsletter|mail|mails|email|emails|e|em|mkt|marketing|info|promo|"
+                      r"comms|updates?|notifications?|notify|announcements?|consumer|service|send|mailer|"
+                      r"messages?|engage|campaign|reply|hello)\.[\w-]+\.[\w.-]+$", re.I)
 TRANSAZ = re.compile(r"\b(?:codice di verifica|verification code|password|accesso|sign[- ]?in|login|ordine|order|"
                      r"spedizione|shipped|consegna|delivery|ricevuta|receipt|fattura|invoice|pagamento|payment|"
-                     r"abbonamento|subscription|conferma|confirm|security alert|avviso di sicurezza|otp)\b", re.I)
+                     r"abbonamento|subscription|conferma|confirm|security alert|avviso di sicurezza|otp|acquisto|"
+                     r"riepilogo|prenotazione|booking|biglietto|ticket|terms|termini|condizioni|privacy|"
+                     r"aggiornamento|update|newsletter|welcome|benvenut[oa]|iscritt[oa]|registrazione)\b", re.I)
 RICHIESTA = re.compile(
     r"\b(?:potresti|potreste|potrebbe|potrebbero|potete|puoi|può|vorrei chiedere|volevo chiedere|sapresti|saprebbe|"
     r"riesci|riuscite|riusciresti|ti chiedo|vi chiedo|ti chiederei|le chiedo|"
@@ -69,11 +78,15 @@ PERSONE = {"richiesta", "conversazione"}
 
 def is_service(addr: str) -> bool:
     dom = addr.split("@")[-1]
-    return bool(NOREPLY.search(addr) or SERVIZI.search(dom + "."))
+    return bool(NOREPLY.search(addr) or SERVIZI.search(dom + ".") or MASS_SUB.search(addr))
 
 
 def _is_reply(m: dict) -> bool:
-    return m.get("thread") not in (None, "", m.get("msgid")) or bool(re.match(r"\s*(re|r|aw|sv)\s*:", m["subject"] or "", re.I))
+    """Risposta in una conversazione a cui hai partecipato (o con oggetto «Re:» da un indirizzo non automatico).
+    Attenzione: con Gmail ogni email ha un codice di conversazione, anche se è da sola: non basta quello."""
+    if m.get("participated"):
+        return True
+    return bool(re.match(r"\s*(re|r|aw|sv)\s*:", m["subject"] or "", re.I)) and not is_service(m["from_addr"] or "")
 
 
 def _to_me(m: dict, me: set[str]) -> bool:
@@ -131,7 +144,7 @@ def categoria(m: dict, me: set[str], known: set[str], rules: list[dict] | None =
         if len(nuovo) < 400:
             return {"cat": "conversazione", "cert": "probabile", "rule": "Persona che conosci, messaggio breve"}
         return {"cat": "conversazione", "cert": "da_capire", "rule": "Persona che conosci, messaggio lungo"}
-    if TRANSAZ.search(m["subject"] or "") and dom not in PRIVATI:
+    if TRANSAZ.search(m["subject"] or "") and not (dom in PRIVATI and RICHIESTA.search(nuovo)):
         return {"cat": "notifica", "cert": "probabile", "rule": "Oggetto da servizio (ordine, codice, fattura...)"}
     if dom in PRIVATI and _to_me(m, me) and (RICHIESTA.search(nuovo) or "?" in nuovo):
         return {"cat": "richiesta", "cert": "da_capire", "rule": "Persona nuova che ti chiede qualcosa"}

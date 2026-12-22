@@ -176,5 +176,8 @@ def test_people_sync_reports_what_is_missing(people, tmp_path, mode):
     s = av.PeopleSync(a, lambda: [(1, "ale@gmail.com", lambda f: "tok")], on_status=lambda aid, st: seen.append((aid, st)))
     s.run_once()
     assert seen == [(1, {"off": "api_off", "scope": "scope"}[mode])] and a.status[1] == seen[0][1]
-    s.run_once()                                   # non insiste ogni mezz'ora
+    s.run_once()                                   # subito dopo non insiste
     assert len(seen) == 1
+    s.last[1] -= 1801                              # mezz'ora dopo: riprova solo se l'API era spenta
+    s.run_once()
+    assert len(seen) == (2 if mode == "off" else 1)

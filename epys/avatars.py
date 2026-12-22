@@ -445,7 +445,9 @@ class PeopleSync:
             except Exception as e:  # noqa: BLE001
                 status = "error"
                 log.info("foto dei contatti (%s) non lette: %s", address, e)
-            self.last[aid] = time.time() if status in ("ok", "scope", "api_off") else time.time() - self.EVERY + 1800
+            # riuscito o permesso mancante (si riprova quando ricolleghi): domani. API spenta o errore: tra mezz'ora,
+            # così dopo averla attivata le foto arrivano senza dover riavviare
+            self.last[aid] = time.time() if status in ("ok", "scope") else time.time() - self.EVERY + 1800
             self.av.status[aid] = status
             self.on_status(aid, status)
 

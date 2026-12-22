@@ -1,0 +1,20 @@
+{
+ "id": "epys",
+ "name": "Epys",
+ "min_atrium": "1.0.0",
+ "entry": {"exe": "Epys.exe", "extra": [], "quit_args": ["--quit"]},
+ "install_dir": "{programs}\\Epys",
+ "data": [{"path": "{localappdata}\\Epys", "role": "content"},
+          {"path": "{localappdata}\\Epys\\cache", "role": "cache"},
+          {"path": "{localappdata}\\Epys\\webview", "role": "cache"},
+          {"path": "{localappdata}\\Epys\\logs", "role": "logs"}],
+ "shortcuts": [{"where": "start", "name": "Epys", "target": "{exe}", "args": "", "optional": false},
+               {"where": "desktop", "name": "Epys", "target": "{exe}", "args": "", "optional": true}],
+ "registry": [],
+ "associations": [],
+ "uninstall_checks": [],
+ "migrate": [],
+ "selftest": true,
+ "notes": {"it": ["Le password e gli accessi delle caselle restano in Gestione credenziali di Windows (voci «Epys/…»)."],
+           "en": ["Mailbox passwords and sign-ins live in Windows Credential Manager (entries “Epys/…”)."]}
+}

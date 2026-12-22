@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Callable
 
 
 class ProviderError(Exception):
@@ -16,6 +17,10 @@ class Offline(ProviderError):
     """Rete assente o server irraggiungibile: si riprova più tardi."""
 
 
+class Cancelled(ProviderError):
+    """La sincronizzazione è stata fermata (chiusura di Epys, account rimosso)."""
+
+
 @dataclass
 class Delta:
     """Cambiamenti da applicare. added: (pid, grezzo, cartelle, non_letta); changed: pid -> (cartelle, non_letta)."""
@@ -25,9 +30,37 @@ class Delta:
     cursor: str = ""
     full: bool = False          # elenco completo: ciò che manca va tolto
     more: bool = False          # ci sono altri cambiamenti: chiedere subito di nuovo
+    keep: list[str] = field(default_factory=list)   # con full: già in locale e ancora presenti, non riscaricate
 
 
 class Provider:
+    #: chiamata dalla sincronizzazione durante gli scaricamenti lunghi: progress(fatte, totale)
+    progress: Callable[[int, int], None] | None = None
+
+    #: chiamata con le email già scaricate, a blocchi, perché compaiano prima della fine dello scaricamento
+    partial: Callable[[list[tuple[str, bytes, list[str], bool]]], None] | None = None
+    PARTIAL = 100
+
+    #: email già salvate in locale per questo account: uno scaricamento iniziale ripreso le salta
+    known: Callable[[], set[str]] | None = None
+
+    def _known(self) -> set[str]:
+        try:
+            return set(self.known()) if self.known else set()
+        except Exception:  # noqa: BLE001
+            return set()
+
+    def _emit(self, items: list[tuple[str, bytes, list[str], bool]]) -> None:
+        if self.partial and items:
+            self.partial(items)
+
+    def _tick(self, done: int, total: int) -> None:
+        if self.progress and total:
+            try:
+                self.progress(done, total)
+            except Exception:  # noqa: BLE001 - l'avanzamento non deve mai fermare lo scaricamento
+                pass
+
     def folders(self) -> list[dict]:
         raise NotImplementedError
 
@@ -39,6 +72,9 @@ class Provider:
 
     def fetch_raw(self, pid: str) -> bytes:
         raise NotImplementedError
+
+    def cancel(self) -> None:
+        """Ferma al più presto il lavoro in corso; chiamata da un altro thread."""
 
     def close(self) -> None:
         pass

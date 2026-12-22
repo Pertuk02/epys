@@ -87,3 +87,51 @@ def test_two_threads_write_safely(tmp_path):
     [t.start() for t in ts]
     [t.join() for t in ts]
     assert len(s.list(None, None, limit=500)) == 80
+
+
+def _putc(s, a, pid, thread, folders=("INBOX",), unread=True, **kw):
+    raw = msg(**kw)
+    return s.upsert(a, pid, mime.parse(raw), raw, list(folders), unread, thread)
+
+
+def test_conversations_group_like_gmail(tmp_path):
+    s, a = _st(tmp_path)
+    _putc(s, a, "s1", "g:sec", oggetto="Avviso di sicurezza", quando=1, unread=False, da="Google <no-reply@accounts.google.com>")
+    _putc(s, a, "s2", "g:sec", oggetto="Avviso di sicurezza", quando=5, unread=True, da="Google <no-reply@accounts.google.com>")
+    _putc(s, a, "x1", "g:x", oggetto="Preventivo", quando=3, unread=False)
+    _putc(s, a, "x2", "g:x", oggetto="Re: Preventivo", quando=7, folders=("SENT",), unread=False, da="Ale <ale@gmail.com>")
+    rows = s.conversations(None, "INBOX")
+    assert [(r["subject"], r["n"], r["unread"]) for r in rows] == [("Preventivo", 2, False), ("Avviso di sicurezza", 2, True)]
+    assert rows[0]["date"] > rows[1]["date"]          # ordine per l'ultima email, anche la tua risposta in Inviata
+    sent = s.conversations(None, "SENT")
+    assert [(r["subject"], r["n"]) for r in sent] == [("Re: Preventivo", 2)]
+    conv = s.conversation(rows[1]["id"])
+    assert len(conv) == 2 and conv[0]["date"] < conv[1]["date"] and not conv[0]["unread"] and conv[1]["unread"]
+
+
+def test_conversations_paginate(tmp_path):
+    s, a = _st(tmp_path)
+    for n in range(7):
+        _putc(s, a, f"p{n}", f"g:{n}", oggetto=f"m{n}", quando=n)
+    first = s.conversations(a, None, limit=3)
+    nxt = s.conversations(a, None, limit=3, before=(first[-1]["date"], first[-1]["id"]))
+    assert [r["subject"] for r in first + nxt] == ["m6", "m5", "m4", "m3", "m2", "m1"]
+
+
+def test_set_thread_and_v1_migration_resets_gmail_cursor(tmp_path):
+    s, a = _st(tmp_path)
+    g = s.add_account("gmail_api", "x@gmail.com", "x", "#fff", {})
+    s.set_cursor(a, "c1")
+    s.set_cursor(g, "c2")
+    _putc(s, g, "p1", None, oggetto="uno")
+    s.set_thread(g, "p1", "g:abc")
+    assert s.db.execute("SELECT thread FROM message").fetchone()[0] == "g:abc"
+    s.db.execute("PRAGMA user_version=1")
+    s.close()
+    s2 = MailStore(tmp_path / "posta.db")
+    assert s2.get_cursor(a) == "c1" and s2.get_cursor(g) is None
+    s2.close()
+    s3 = MailStore(tmp_path / "posta.db")              # solo una volta
+    s3.set_cursor(g, "c3")
+    s3.close()
+    assert MailStore(tmp_path / "posta.db").get_cursor(g) == "c3"

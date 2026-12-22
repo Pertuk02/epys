@@ -42,13 +42,44 @@ function longDate(ts) {
   const d = new Date(ts * 1000);
   return d.toLocaleDateString(lang, { weekday: "short", day: "numeric", month: "long", year: "numeric" }) + ` · ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
+// ------------------------------------------------------------------ loghi e foto dei mittenti
+const AV = {};                              // indirizzo -> {u: data URI o "", k: "photo" | "logo" | ""}
+const AV_PAL = ["#5b7fd6", "#d0644f", "#3f9e7a", "#a465c8", "#c9922f", "#3d9fb0", "#c8577d", "#7a7fcf", "#6f9a3c", "#b0703f"];
+function avColor(s) { let h = 0; for (const c of String(s || "")) h = (h * 31 + c.charCodeAt(0)) >>> 0; return AV_PAL[h % AV_PAL.length]; }
+function initial(s) { const m = String(s || "?").replace(/^["'\s]+/, "").match(/[\p{L}\p{N}]/u); return (m ? m[0] : "?").toUpperCase(); }
+function avHtml(addr, name, cls = "") {
+  const a = String(addr || "").toLowerCase(), got = AV[a];
+  if (got && got.u) return `<i class="av ${got.k} ${cls}" data-a="${esc(a)}"><img src="${got.u}" alt=""></i>`;
+  return `<i class="av ${cls}" data-a="${esc(a)}" style="--c:${avColor(a || name)}">${esc(initial(name || a))}</i>`;
+}
+const avWant = new Set(); let avTimer = null;
+function wantAvatars(addrs) {
+  for (let a of addrs) { a = String(a || "").toLowerCase(); if (a.includes("@") && !(a in AV)) avWant.add(a); }
+  if (avWant.size) { clearTimeout(avTimer); avTimer = setTimeout(flushAvatars, 40); }
+}
+async function flushAvatars() {
+  const list = [...avWant]; avWant.clear();
+  if (!list.length || !api) return;
+  const r = await api.avatars(list);
+  if (r.ok) applyAvatars(r.map);
+}
+function applyAvatars(map) {
+  Object.assign(AV, map);
+  for (const [a, v] of Object.entries(map)) {
+    if (!v.u) continue;
+    $$(`.av[data-a="${CSS.escape(a)}"]`).forEach(el => { el.classList.add(v.k); el.style.removeProperty("--c"); el.innerHTML = `<img src="${v.u}" alt="">`; });
+  }
+}
 function size(b) { return b < 1024 ? `${b} B` : b < 1048576 ? `${(b / 1024).toFixed(0)} KB` : `${(b / 1048576).toFixed(1)} MB`; }
 
 // ------------------------------------------------------------------ eventi dal programma
 window.Epys = {
   on(kind, d) {
     switch (kind) {
-      case "sync_state": { const a = S.accounts.find(x => x.id === d.account); if (a) { a.state = d.state; a.detail = d.detail; } paintSync(); paintAccounts(); break; }
+      case "sync_state": { const a = S.accounts.find(x => x.id === d.account); if (a) { a.state = d.state; a.detail = d.detail; } if (d.state !== "syncing") delete prog[d.account]; paintSync(); paintAccounts(); break; }
+      case "sync_progress": onProgress(d); break;
+      case "avatars": applyAvatars(d); break;
+      case "photos_status": onPhotosStatus(d); break;
       case "mail_changed": scheduleReload(); break;
       case "account_added": closeModal(); toast(t("added", { a: d.address })); reloadAccounts(); break;
       case "account_error": onGoogleError(d); break;
@@ -86,13 +117,35 @@ function paintAccounts() {
     const fl = on ? `<div class="folders">${(a.folders.length ? a.folders : [{ id: "INBOX", name: "Inbox" }]).map(f =>
       `<button class="nav ${view.folder === f.id ? "active" : ""}" data-acc="${a.id}" data-folder="${esc(f.id)}">${ICON.folder}<span class="lbl">${esc(folderName(f))}</span></button>`).join("")}</div>` : "";
     return `<div class="acc"><button class="nav ${on && !view.folder ? "active" : ""}" data-acc="${a.id}" title="${esc(a.address)}${a.detail ? "\n" + esc(a.detail) : ""}">
-      <i class="sw" style="background:${esc(a.color)}"></i><span class="lbl">${esc(a.name || a.address)}</span>${bad || (a.unread ? `<span class="n">${a.unread}</span>` : "")}</button>${fl}</div>`;
+      ${a.photo ? `<i class="sw ph" style="--c:${esc(a.color)}"><img src="${a.photo}" alt=""></i>` : `<i class="sw" style="background:${esc(a.color)}"></i>`}<span class="lbl">${esc(a.name || a.address)}</span>${bad || (a.unread ? `<span class="n">${a.unread}</span>` : "")}</button>${fl}</div>`;
   }).join("");
   $$("#accs .nav").forEach(b => b.onclick = () => {
     const a = S.accounts.find(x => x.id === +b.dataset.acc);
     if (!b.dataset.folder && a.state === "reconnect") return reconnect(a);
     go({ kind: "folder", account: a.id, folder: b.dataset.folder || "INBOX" });
   });
+}
+// avanzamento degli scaricamenti lunghi: account -> {done, total, t0, d0}
+const prog = {};
+function onProgress(d) {
+  const p = prog[d.account];
+  if (!p || p.total !== d.total || d.done < p.done) prog[d.account] = { done: d.done, total: d.total, t0: Date.now(), d0: d.done };
+  else p.done = d.done;
+  paintSync();
+}
+function progText() {
+  const ps = Object.values(prog).filter(p => p.done < p.total);
+  if (!ps.length) return null;
+  const done = ps.reduce((s, p) => s + p.done, 0), total = ps.reduce((s, p) => s + p.total, 0);
+  // stima del tempo che manca: solo quando ci sono abbastanza dati per non sparare numeri a caso
+  let eta = "", left = 0;
+  for (const p of ps) {
+    const secs = (Date.now() - p.t0) / 1000, got = p.done - p.d0;
+    if (secs < 4 || got < 10) { left = -1; break; }
+    left = Math.max(left, (p.total - p.done) / (got / secs));
+  }
+  if (left > 0) eta = " · " + (left < 60 ? t("eta_s") : t("eta_m", { n: Math.ceil(left / 60) }));
+  return { txt: t("st_download", { d: done.toLocaleString(lang), n: total.toLocaleString(lang) }) + eta, frac: done / total };
 }
 function paintSync() {
   const st = S.accounts.map(a => a.state);
@@ -102,6 +155,11 @@ function paintSync() {
   else if (st.includes("syncing")) { cls = "syncing"; txt = t("st_syncing"); }
   const bad = st.filter(s => ["reconnect", "error", "offline"].includes(s)).length;
   if (bad && !st.includes("syncing")) { cls = st.includes("reconnect") || st.includes("error") ? "reconnect" : "offline"; txt = t("st_n_problems", { n: bad }); }
+  const pr = st.includes("syncing") ? progText() : null;
+  if (pr) txt = pr.txt;
+  $("#syncPill").classList.toggle("busy", !!pr);
+  $("#syncBar").style.width = pr ? (pr.frac * 100).toFixed(1) + "%" : "0";
+  $("#syncPill").title = pr ? pr.txt : t("sync_now");
   dot.className = "dot " + cls; $("#syncText").textContent = txt;
 }
 
@@ -139,19 +197,21 @@ async function loadMore() {
 }
 function paintList() {
   $("#listTitle").textContent = viewTitle();
-  $("#listCount").textContent = items.length ? t(done ? "n_msgs" : "n_more", { n: items.length }) : "";
+  const keys = view.kind === "search" ? ["n_msgs", "n_more"] : ["n_conv", "n_conv_more"];
+  $("#listCount").textContent = items.length ? t(done ? keys[0] : keys[1], { n: items.length }) : "";
   const rows = $("#rows");
   if (!items.length) {
     rows.innerHTML = `<div class="list-empty">${!S.accounts.length ? t("empty_none") : view.kind === "search" ? t("no_results") : t("empty_list")}</div>`;
     return;
   }
   rows.innerHTML = items.map(m => `<div class="row ${m.unread ? "unread" : ""} ${m.id === selId ? "sel" : ""}" data-id="${m.id}">
-    <i class="bar" style="background:${esc(m.color)}"></i>
-    <div class="from">${esc(m.from_name || m.from_addr)}</div><div class="date">${shortDate(m.date)}</div>
+    <i class="bar" style="background:${esc(m.color)}"></i>${avHtml(m.from_addr, m.from_name)}
+    <div class="from"><span class="nm">${esc(m.from_name || m.from_addr)}</span>${m.n > 1 ? `<span class="cnt">${m.n}</span>` : ""}</div><div class="date">${shortDate(m.date)}</div>
     <div class="subj">${esc(m.subject || t("no_subject"))}</div>
     <div class="snip">${m.has_att ? ICON.clip : ""}<span>${esc(m.snippet)}</span></div></div>`).join("")
     + (done ? "" : `<button class="more" id="more">${t("load_more")}</button>`);
   $$(".row", rows).forEach(r => r.onclick = () => openMsg(+r.dataset.id));
+  wantAvatars(items.map(m => m.from_addr));
   const mb = $("#more"); if (mb) mb.onclick = loadMore;
 }
 $("#rows").addEventListener("scroll", e => { const el = e.target; if (el.scrollTop + el.clientHeight > el.scrollHeight - 300) loadMore(); });
@@ -166,19 +226,41 @@ $("#rows").addEventListener("keydown", e => {
 });
 
 // ------------------------------------------------------------------ lettura
-async function openMsg(id, showImages = false) {
+// Una riga dell'elenco è una conversazione: si apre l'ultima email (nella ricerca, quella trovata) e sopra
+// compaiono le altre, una riga ciascuna; un clic le apre.
+let conv = [];
+async function openMsg(id) {
   selId = id;
   $$(".row").forEach(r => r.classList.toggle("sel", +r.dataset.id === id));
+  const r = await api.conversation(id);
+  if (!r.ok) return toast(errText(r), true);
+  conv = r.items.length ? r.items : [{ id }];
+  const it = items.find(x => x.id === id);
+  if (it && it.unread) { it.unread = false; $(`.row[data-id="${id}"]`)?.classList.remove("unread"); }
+  if (r.was_unread && r.was_unread.length) reloadAccounts();
+  const focus = view.kind === "search" ? id : conv[conv.length - 1].id;
+  await showMsg(focus);
+}
+function paintConv(openId) {
+  const box = $("#conv"), head = $("#convHead");
+  box.hidden = head.hidden = conv.length < 2;
+  if (conv.length < 2) { box.innerHTML = ""; return; }
+  head.textContent = t("conv_n", { n: conv.length });
+  box.innerHTML = conv.map(c => `<button class="conv-row ${c.id === openId ? "on" : ""} ${c.unread ? "unread" : ""}" data-cid="${c.id}">
+    ${avHtml(c.from_addr, c.from_name, "sm")}<span class="nm">${esc(c.from_name || c.from_addr)}</span><span class="sn">${esc(c.snippet)}</span><span class="dt">${shortDate(c.date)}</span></button>`).join("");
+  $$(".conv-row", box).forEach(b => b.onclick = () => showMsg(+b.dataset.cid));
+  wantAvatars(conv.map(c => c.from_addr));
+}
+async function showMsg(id, showImages = false) {
   const r = await api.message(id, showImages);
   if (!r.ok) return toast(errText(r), true);
   const m = cur = r.message;
-  const it = items.find(x => x.id === id);
-  if (it && it.unread) { it.unread = false; $(`.row[data-id="${id}"]`)?.classList.remove("unread"); reloadAccounts(); }
   $("#readerEmpty").hidden = true; $("#msg").hidden = false;
-  $("#mSubject").textContent = m.subject || t("no_subject");
+  $("#mSubject").textContent = (conv[0] && conv.length > 1 ? conv[0].subject : m.subject) || t("no_subject");
+  paintConv(id);
   const name = m.from_name || m.from_addr;
-  $("#mAvatar").textContent = (name || "?").trim().charAt(0).toUpperCase();
-  $("#mAvatar").style.background = m.color || "var(--accent)";
+  $("#mAvatar").innerHTML = avHtml(m.from_addr, name, "big");
+  wantAvatars([m.from_addr]);
   $("#mFrom").textContent = name; $("#mAddr").textContent = m.from_name ? `<${m.from_addr}>` : "";
   const fmt = l => l.map(([n, a]) => n || a).join(", ");
   $("#mTo").textContent = [m.to.length ? `${t("to")} ${fmt(m.to)}` : "", m.cc.length ? `${t("cc")} ${fmt(m.cc)}` : ""].filter(Boolean).join(" · ");
@@ -192,7 +274,7 @@ async function openMsg(id, showImages = false) {
   $$("[data-save]").forEach(b => b.onclick = async () => { const r = await api.save_attachment(+b.dataset.save); if (r.ok) toast(t("saved", { p: r.path })); else if (r.code !== "cancelled") toast(errText(r), true); });
   $("#body").srcdoc = m.html_safe;
 }
-$("#showImgs").onclick = () => cur && openMsg(cur.id, true);
+$("#showImgs").onclick = () => cur && showMsg(cur.id, true);
 $("#body").addEventListener("load", () => {
   // i link del messaggio si aprono nel browser di sistema, passando dal controllo del programma
   try {
@@ -313,9 +395,10 @@ function settingsForm() {
     <div class="grid2" style="grid-template-columns:1fr 1fr"><div class="field"><label>${t("s_lang")}</label><select id="sLang">${opt("auto", "s_lang_auto", s.lang)}<option value="it" ${s.lang === "it" ? "selected" : ""}>Italiano</option><option value="en" ${s.lang === "en" ? "selected" : ""}>English</option></select></div>
     <div class="field"><label>${t("s_theme")}</label><select id="sTheme">${opt("dark", "s_dark", s.theme)}${opt("light", "s_light", s.theme)}</select></div></div>
     <div class="field"><label>${t("s_images")}</label><select id="sImg">${opt("never", "s_img_never", s.show_images)}${opt("always", "s_img_always", s.show_images)}</select></div>
+    <div class="field"><label>${t("s_pics")}</label><select id="sPics"><option value="1" ${s.sender_pics ? "selected" : ""}>${t("s_pics_on")}</option><option value="0" ${s.sender_pics ? "" : "selected"}>${t("s_pics_off")}</option></select></div>
     <div class="field"><label>${t("s_limit")}</label><select id="sLim">${[500, 1000, 2000, 5000].map(n => `<option ${+s.initial_limit === n ? "selected" : ""}>${n}</option>`).join("")}</select></div>
     <div class="side-sec" style="margin:18px 0 4px">${t("s_accounts")}</div>
-    ${S.accounts.map(a => `<div class="set-acc" data-id="${a.id}"><input type="color" value="${esc(a.color)}"><div class="nm"><input value="${esc(a.name)}"><div class="ad">${esc(a.address)}</div></div>
+    ${S.accounts.map(a => `<div class="set-acc" data-id="${a.id}"><input type="color" value="${esc(a.color)}"><div class="nm"><input value="${esc(a.name)}"><div class="ad">${esc(a.address)}</div>${photoNote(a)}</div>
       ${a.state === "reconnect" ? `<button class="btn" data-rc="${a.id}">${t("reconnect")}</button>` : ""}<button class="btn danger" data-rm="${a.id}">${t("remove")}</button></div>`).join("")}
     <div class="actions"><button class="btn primary" id="sClose">${t("close")}</button></div>`);
   const save = async (k, v) => { const r = await api.set(k, v); if (r.ok) S.settings = r.settings; };
@@ -323,6 +406,12 @@ function settingsForm() {
   $("#sTheme").onchange = async e => { await save("theme", e.target.value); applyTheme(); };
   $("#sImg").onchange = e => save("show_images", e.target.value);
   $("#sLim").onchange = e => save("initial_limit", +e.target.value);
+  $("#sPics").onchange = async e => {
+    await save("sender_pics", e.target.value === "1");
+    for (const k of Object.keys(AV)) delete AV[k];
+    await reloadAccounts(); paintList(); if (cur) showMsg(cur.id);
+  };
+  $$("[data-prc]").forEach(b => b.onclick = () => reconnect(S.accounts.find(x => x.id === +b.dataset.prc)));
   $$(".set-acc").forEach(row => {
     const id = +row.dataset.id, nm = $(".nm input", row), col = $("input[type=color]", row);
     const upd = async () => { await api.rename_account(id, nm.value.trim(), col.value); reloadAccounts(); };
@@ -335,6 +424,20 @@ function settingsForm() {
   });
   $$("[data-rc]").forEach(b => b.onclick = () => reconnect(S.accounts.find(x => x.id === +b.dataset.rc)));
   $("#sClose").onclick = closeModal;
+}
+
+function photoNote(a) {
+  if (a.kind !== "gmail_api" || !S.settings.sender_pics) return "";
+  if (a.photos === "scope") return `<div class="photo-note">${t("ph_scope")} <button class="link" data-prc="${a.id}">${t("reconnect")}</button></div>`;
+  if (a.photos === "api_off") return `<div class="photo-note">${t("ph_api")}</div>`;
+  return "";
+}
+let photoToast = false;
+function onPhotosStatus(d) {
+  const a = S.accounts.find(x => x.id === d.account);
+  if (a) a.photos = d.status;
+  if ((d.status === "scope" || d.status === "api_off") && !photoToast) { photoToast = true; toast(d.status === "scope" ? t("ph_toast") : t("ph_api").replace(/<[^>]+>/g, "")); }
+  if (d.status === "ok") reloadAccounts();
 }
 
 // ------------------------------------------------------------------ finestra

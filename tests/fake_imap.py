@@ -14,12 +14,13 @@ class Box:
         self.down = False
         self.gmid = 9000
 
-    def add(self, folder, raw, seen=False, labels=("\\Inbox",)):
+    def add(self, folder, raw, seen=False, labels=("\\Inbox",), thrid=None):
         f = self.folders[folder]
         uid = f["next"]
         f["next"] += 1
         self.gmid += 1
-        f["msgs"][uid] = {"raw": raw, "seen": seen, "gmid": self.gmid, "labels": list(labels)}
+        f["msgs"][uid] = {"raw": raw, "seen": seen, "gmid": self.gmid, "labels": list(labels),
+                          "thrid": thrid or self.gmid}
         return uid
 
     def client(self):
@@ -94,7 +95,7 @@ class Conn:
                 head += f" RFC822.SIZE {len(m['raw'])}".encode()
             if "X-GM" in what:
                 labs = " ".join(m["labels"])
-                head += f" X-GM-MSGID {m['gmid']} X-GM-LABELS ({labs})".encode()
+                head += f" X-GM-MSGID {m['gmid']} X-GM-THRID {m.get('thrid', m['gmid'])} X-GM-LABELS ({labs})".encode()
             if "BODY.PEEK" in what:
                 raw = m["raw"] if "HEADER" not in what else m["raw"].split(b"\r\n\r\n")[0]
                 rows.append((head + b" BODY[] {%d}" % len(raw), raw))

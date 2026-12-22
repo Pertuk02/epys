@@ -90,3 +90,27 @@ def test_search_and_state(api):
     st = api.state()
     assert st["accounts"][0]["address"] == "ale@esempio.it" and st["accounts"][0]["folders"][0]["id"] == "INBOX"
     assert "config" not in st["accounts"][0]
+
+
+def test_conversation_groups_replies_and_marks_all_read(api):
+    b = Box()
+    b.add("INBOX", msg(oggetto="Preventivo telaio", mid="<p1@x>", quando=1))
+    b.add("INBOX", msg(oggetto="Re: Preventivo telaio", mid="<p2@x>", reply="<p1@x>", quando=2))
+    b.add("INBOX", msg(oggetto="Altro", mid="<a1@x>", quando=3))
+    api._imap_connect = b.client
+    api.add_imap("ale@esempio.it", b.password, "imap.esempio.it")
+    assert wait(lambda: len(api.messages()["items"]) == 2)
+    rows = api.messages()["items"]
+    conv = next(r for r in rows if r["n"] == 2)
+    assert conv["subject"] == "Re: Preventivo telaio" and conv["unread"]
+    got = api.conversation(conv["id"])
+    assert [m["subject"] for m in got["items"]] == ["Preventivo telaio", "Re: Preventivo telaio"]
+    assert len(got["was_unread"]) == 2
+    assert not next(r for r in api.messages()["items"] if r["n"] == 2)["unread"]
+
+
+def test_avatars_endpoint_and_toggle(api):
+    assert api.avatars(["amico@gmail.com", "nonemail"])["map"] == {"amico@gmail.com": {"u": "", "k": ""}}
+    api.set("sender_pics", False)
+    assert api.avatars(["amico@gmail.com"])["map"] == {}
+    assert api.state()["accounts"] == [] and api.state()["settings"]["sender_pics"] is False

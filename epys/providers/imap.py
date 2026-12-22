@@ -13,7 +13,7 @@ import ssl
 import time
 from typing import Callable
 
-from epys.providers.base import AuthRevoked, Delta, Offline, Provider, ProviderError
+from epys.providers.base import AuthRevoked, Cancelled, Delta, Offline, Provider, ProviderError
 
 BIG = 25 * 1024 * 1024
 FULL_CHECK = 15 * 60
@@ -22,6 +22,7 @@ GM_LABELS = {"\\Inbox": "INBOX", "\\Sent": "SENT", "\\Draft": "DRAFT", "\\Starre
 _FETCH_HEAD = re.compile(rb"UID (\d+)")
 _FLAGS = re.compile(rb"FLAGS \(([^)]*)\)")
 _GMID = re.compile(rb"X-GM-MSGID (\d+)")
+_GMTHR = re.compile(rb"X-GM-THRID (\d+)")
 _GMLAB = re.compile(rb"X-GM-LABELS \(((?:[^()\"]|\"(?:[^\"\\]|\\.)*\")*)\)")
 _SIZE = re.compile(rb"RFC822\.SIZE (\d+)")
 
@@ -47,6 +48,9 @@ class ImapProvider(Provider):
         self._connect = connect or (lambda: imaplib.IMAP4_SSL(self.host, self.port, timeout=60,
                                                                ssl_context=ssl.create_default_context()))
         self._c = None
+        self._done = self._total = 0                            # avanzamento dello scaricamento iniziale
+        self._cancelled = False
+        self.threads: dict[str, str] = {}                       # pid -> conversazione Gmail (X-GM-THRID)
         self._folders: list[tuple[str, str]] | None = None     # (nome IMAP, id cartella in Epys)
 
     # ------------------------------------------------------------------ connessione
@@ -69,6 +73,9 @@ class ImapProvider(Provider):
             raise Offline(str(e)) from e
         self._c = c
         return c
+
+    def cancel(self):
+        self._cancelled = True
 
     def close(self):
         if self._c is not None:
@@ -123,10 +130,13 @@ class ImapProvider(Provider):
         return int((v[-1] if v and v[-1] else b"0"))
 
     # ------------------------------------------------------------------ scaricamento
-    def _items(self, c, uids: list[bytes], name: str, fid: str, uidv: int) -> list[tuple[str, bytes, list[str], bool]]:
+    def _items(self, c, uids: list[bytes], name: str, fid: str, uidv: int, have: set[str] | None = None,
+               changed: dict | None = None) -> list[tuple[str, bytes, list[str], bool]]:
+        """Scarica le email `uids`. Quelle in `have` (già in locale) non si riscaricano: le loro cartelle e lo
+        stato di lettura, che arrivano gratis con FLAGS, vanno in `changed`."""
         if not uids:
             return []
-        extra = " X-GM-MSGID X-GM-LABELS" if self.gmail else ""
+        extra = " X-GM-MSGID X-GM-THRID X-GM-LABELS" if self.gmail else ""
         sizes = {}
         for i in range(0, len(uids), 300):
             typ, rows = c.uid("FETCH", b",".join(uids[i:i + 300]), f"(RFC822.SIZE FLAGS{extra})")
@@ -135,25 +145,39 @@ class ImapProvider(Provider):
                 u, s = _FETCH_HEAD.search(head), _SIZE.search(head)
                 if u:
                     sizes[u.group(1)] = (int(s.group(1)) if s else 0, head)
-        out = []
-        for u in uids:
+        out, sent = [], 0
+        for k, u in enumerate(uids, 1):
+            if self._cancelled:
+                raise Cancelled("fermato")
+            self._done += 1
+            self._tick(*((self._done, self._total) if self._total else (k, len(uids))))
             size, head = sizes.get(u, (0, b""))
-            part = "BODY.PEEK[HEADER]" if size > BIG else "BODY.PEEK[]"
-            typ, rows = c.uid("FETCH", u, f"({part})")
-            raw = next((r[1] for r in rows or [] if isinstance(r, tuple)), None)
-            if raw is None:
-                continue
             flags = (_FLAGS.search(head).group(1) if _FLAGS.search(head) else b"").split()
             unread = b"\\Seen" not in flags
             if self.gmail:
                 gm = _GMID.search(head)
                 lab = _GMLAB.search(head)
-                labels = _labels(lab.group(1)) if lab else []
                 if not gm:
                     continue
-                out.append((gm.group(1).decode(), raw, labels, unread))
+                pid, labels = gm.group(1).decode(), (_labels(lab.group(1)) if lab else [])
+                thr = _GMTHR.search(head)
+                if thr:
+                    self.threads[pid] = "g:" + thr.group(1).decode()
             else:
-                out.append((f"{fid}:{uidv}:{u.decode()}", raw, [fid], unread))
+                pid, labels = f"{fid}:{uidv}:{u.decode()}", [fid]
+            if have is not None and pid in have:
+                if changed is not None:
+                    changed[pid] = (labels, unread)
+                continue
+            part = "BODY.PEEK[HEADER]" if size > BIG else "BODY.PEEK[]"
+            typ, rows = c.uid("FETCH", u, f"({part})")
+            raw = next((r[1] for r in rows or [] if isinstance(r, tuple)), None)
+            if raw is None:
+                continue
+            out.append((pid, raw, labels, unread))
+            if len(out) - sent >= self.PARTIAL:
+                self._emit(out[sent:])
+                sent = len(out)
         return out
 
     def _search(self, c, crit: str) -> list[bytes]:
@@ -164,16 +188,20 @@ class ImapProvider(Provider):
         limit = limit or self.limit
 
         def run(c):
-            cur, added = {}, []
-            for name, fid in self._plan(c):
+            cur, added, plan, changed, have = {}, [], [], {}, self._known()
+            for name, fid in self._plan(c):                     # prima si conta, così l'avanzamento ha un totale
                 uidv = self._examine(c, name)
                 uids = sorted(self._search(c, "ALL"))
                 share = limit if fid in ("*", "INBOX") else max(50, limit // 4)
-                pick = [str(u).encode() for u in uids[-share:]]
-                added += self._items(c, pick, name, fid, uidv)
+                plan.append((name, fid, uidv, uids, [str(u).encode() for u in uids[-share:]]))
+            self._done, self._total = 0, sum(len(p[4]) for p in plan)
+            for name, fid, uidv, uids, pick in plan:
+                if self._examine(c, name) != uidv:
+                    raise ProviderError("La cartella è cambiata durante lo scaricamento: riprovo.")
+                added += self._items(c, pick, name, fid, uidv, have, changed)
                 cur[name] = [uidv, uids[-1] if uids else 0]
             cur["_check"] = time.time()
-            return Delta(added=added, cursor=json.dumps(cur), full=True)
+            return Delta(added=added, changed=changed, cursor=json.dumps(cur), full=True)
         return self._do(run)
 
     def changes(self, cursor: str) -> Delta:
@@ -183,6 +211,7 @@ class ImapProvider(Provider):
             return self.initial()
 
         def run(c):
+            self._done = self._total = 0
             d = Delta()
             full_check = time.time() - cur.get("_check", 0) > FULL_CHECK
             for name, fid in self._plan(c):

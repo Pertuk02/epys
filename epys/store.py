@@ -15,7 +15,7 @@ from pathlib import Path
 
 from epys.mime import Parsed, snippet
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 RAW_MAX = 25 * 1024 * 1024
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS account(
@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS message(
 CREATE INDEX IF NOT EXISTS message_date ON message(date DESC, id DESC);
 CREATE INDEX IF NOT EXISTS message_acc_date ON message(account, date DESC, id DESC);
 CREATE INDEX IF NOT EXISTS message_thread ON message(thread);
+CREATE INDEX IF NOT EXISTS message_acc_thread ON message(account, thread, date);
 CREATE TABLE IF NOT EXISTS msgfolder(message INTEGER NOT NULL REFERENCES message(id) ON DELETE CASCADE,
   folder TEXT NOT NULL, PRIMARY KEY(message, folder));
 CREATE INDEX IF NOT EXISTS msgfolder_folder ON msgfolder(folder, message);
@@ -74,7 +75,12 @@ class MailStore:
         self.lock = threading.RLock()
         self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None, timeout=30)
         self.db.executescript("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL;")
+        old = self.db.execute("PRAGMA user_version").fetchone()[0]
         self.db.executescript(SCHEMA)
+        if 0 < old < 2:
+            # 2: conversazioni di Gmail. Un giro iniziale (solo elenchi, le email già scaricate non si riscaricano)
+            # porta il codice di conversazione anche alle email già in locale.
+            self.db.execute("UPDATE account SET cursor=NULL WHERE kind IN ('gmail_api', 'gmail_imap')")
         self.db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
     def close(self):
@@ -159,9 +165,11 @@ class MailStore:
         return [{"id": r[0], "name": r[1], "kind": r[2]} for r in rows]
 
     # ------------------------------------------------------------------ messaggi
-    def upsert(self, account: int, pid: str, p: Parsed, raw: bytes, folders: list[str], unread: bool) -> int:
-        """Idempotente su (account, pid): la stessa email arrivata due volte resta una riga."""
-        thread = (p.references[:1] or p.in_reply_to[:1] or [p.message_id])[0]
+    def upsert(self, account: int, pid: str, p: Parsed, raw: bytes, folders: list[str], unread: bool,
+               thread: str | None = None) -> int:
+        """Idempotente su (account, pid): la stessa email arrivata due volte resta una riga.
+        `thread`: la conversazione secondo il fornitore (Gmail); senza, la si ricava dalle intestazioni."""
+        thread = thread or (p.references[:1] or p.in_reply_to[:1] or [p.message_id])[0]
         date = p.date.timestamp() if p.date else time.time()
         sender = p.from_[0] or p.from_[1]
         own = self.lock._is_owned() if hasattr(self.lock, "_is_owned") else False
@@ -205,6 +213,11 @@ class MailStore:
             if unread is not None:
                 self.db.execute("UPDATE message SET unread=? WHERE id=?", (int(unread), r[0]))
 
+    def set_thread(self, account: int, pid: str, thread: str) -> None:
+        with self.lock:
+            self.db.execute("UPDATE message SET thread=? WHERE account=? AND pid=? AND thread<>?",
+                            (thread, account, pid, thread))
+
     def remove(self, account: int, pid: str) -> None:
         with self.lock:
             r = self.db.execute("SELECT id FROM message WHERE account=? AND pid=?", (account, pid)).fetchone()
@@ -236,6 +249,65 @@ class MailStore:
         args.append(limit)
         with self.lock:
             return [_row(r) for r in self.db.execute(sql, args)]
+
+    def conversations(self, account: int | None, folder: str | None, limit: int = 200,
+                      before: tuple[float, int] | None = None) -> list[dict]:
+        """Una riga per conversazione, come Gmail. La conversazione compare se almeno una sua email è nella
+        vista (cartella/account); la riga mostra l'ultima email della vista, la data è quella dell'ultima
+        email della conversazione, `n` le conta tutte (anche le tue risposte), `unread` se ce n'è una da leggere.
+        Paginazione su (data, id della riga)."""
+        hit, args = "SELECT DISTINCT m.account, m.thread FROM message m", []
+        if folder:
+            hit += " JOIN msgfolder f ON f.message=m.id AND f.folder=?"
+            args.append(folder)
+        if account is not None:
+            hit += " WHERE m.account=?"
+            args.append(account)
+        vis = "SELECT m.id, m.account, m.thread, m.date FROM message m"
+        vargs = []
+        if folder:
+            vis += " JOIN msgfolder f ON f.message=m.id AND f.folder=?"
+            vargs.append(folder)
+        if account is not None:
+            vis += " WHERE m.account=?"
+            vargs.append(account)
+        sql = f"""
+        WITH hit AS ({hit}),
+        conv AS (SELECT m.account, m.thread, max(m.date) last, count(*) n, max(m.unread) unread
+                 FROM message m JOIN hit h ON h.account=m.account AND h.thread=m.thread GROUP BY m.account, m.thread),
+        vis AS (SELECT v.id, v.account, v.thread,
+                       row_number() OVER (PARTITION BY v.account, v.thread ORDER BY v.date DESC, v.id DESC) rn
+                FROM ({vis}) v),
+        top AS (SELECT vis.id, conv.last, conv.n, conv.unread FROM vis JOIN conv ON conv.account=vis.account
+                AND conv.thread=vis.thread WHERE vis.rn=1)
+        SELECT {LIST_COLS}, top.last, top.n, top.unread FROM top JOIN message m ON m.id=top.id
+        JOIN account a ON a.id=m.account"""
+        allargs = args + vargs
+        if before:
+            sql += " WHERE (top.last < ? OR (top.last = ? AND m.id < ?))"
+            allargs += [before[0], before[0], before[1]]
+        sql += " ORDER BY top.last DESC, m.id DESC LIMIT ?"
+        allargs.append(limit)
+        with self.lock:
+            rows = self.db.execute(sql, allargs).fetchall()
+        out = []
+        for r in rows:
+            d = _row(r)
+            d.update(date=r[12], n=r[13], unread=bool(r[14]))
+            out.append(d)
+        return out
+
+    def conversation(self, message_id: int) -> list[dict]:
+        """Tutte le email della conversazione di `message_id`, dalla più vecchia."""
+        with self.lock:
+            rows = self.db.execute(f"SELECT {LIST_COLS} FROM message m JOIN account a ON a.id=m.account "
+                                   "JOIN message x ON x.id=? AND x.account=m.account AND x.thread=m.thread "
+                                   "ORDER BY m.date, m.id", (message_id,)).fetchall()
+        return [_row(r) for r in rows]
+
+    def mark_read_many(self, ids: list[int]) -> None:
+        with self.lock:
+            self.db.executemany("UPDATE message SET unread=0 WHERE id=?", [(i,) for i in ids])
 
     def get(self, message_id: int) -> dict | None:
         with self.lock:

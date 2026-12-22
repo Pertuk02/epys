@@ -12,6 +12,7 @@ from email import message_from_bytes, policy
 from pathlib import Path
 
 from epys import mime, oauth, paths
+from epys.avatars import Avatars, PeopleSync
 from epys.providers.base import AuthRevoked, Offline, ProviderError
 from epys.providers.gmail import GmailProvider
 from epys.providers.imap import ImapProvider
@@ -65,6 +66,9 @@ class Api:
         self._store = MailStore(paths.data_dir() / "posta.db")
         self._hub = SyncHub(self._store, self._notify, self._provider)
         self._shown: set[int] = set()
+        self._avatars = Avatars(paths.cache_dir() / "loghi", self._notify, enabled=lambda: bool(self._settings.get("sender_pics")))
+        self._people = PeopleSync(self._avatars, self._google_accounts,
+                                  on_status=lambda aid, st: self._notify("photos_status", {"account": aid, "status": st}))
 
     # ------------------------------------------------------------ collegamenti con la finestra
     def attach(self, window):
@@ -110,6 +114,11 @@ class Api:
     # ------------------------------------------------------------ ciclo di vita
     def start_sync(self) -> None:
         threading.Thread(target=self._hub.start_all, daemon=True).start()
+        self._people.start()
+
+    def _google_accounts(self):
+        return [(a["id"], a["address"], self._token_getter(a["id"])) for a in self._store.accounts()
+                if a["kind"] == "gmail_api" and a["state"] != "reconnect"]
 
     def shutdown(self) -> None:
         self._hub.stop_all()
@@ -162,6 +171,8 @@ class Api:
             a = dict(a)
             a.pop("config", None)
             a["folders"] = self._store.folder_list(a["id"])
+            a["photo"] = self._avatars.own_photo(a["address"]) if self._settings.get("sender_pics") else ""
+            a["photos"] = self._avatars.status.get(a["id"], "")
             out.append(a)
         return out
 
@@ -175,6 +186,8 @@ class Api:
 
     def set(self, key, value):
         self._settings.save({key: value})
+        if key == "sender_pics" and value:
+            self._people.now()
         return _ok(settings=dict(self._settings))
 
     # ------------------------------------------------------------ account
@@ -210,6 +223,8 @@ class Api:
                 self._secrets.put(self._tokens_key(aid), t.to_json())
                 self._store.set_account_state(aid, "ok")
                 self._hub.add(aid)
+                self._people.last.pop(aid, None)
+                self._people.now()
                 self._notify("account_added", {"id": aid, "address": t.email})
             except Exception as e:  # noqa: BLE001
                 log.warning("accesso Google non riuscito: %s", e)
@@ -285,8 +300,27 @@ class Api:
     @_guard
     def messages(self, account_id=None, folder=None, before=None):
         b = (float(before[0]), int(before[1])) if before else None
-        rows = self._store.list(int(account_id) if account_id not in (None, "") else None, folder or None, 200, b)
+        rows = self._store.conversations(int(account_id) if account_id not in (None, "") else None, folder or None, 200, b)
         return _ok(items=rows)
+
+    @_guard
+    def conversation(self, message_id):
+        """Le email della conversazione, dalla più vecchia; aprirla la segna tutta come letta (solo in Epys)."""
+        items = self._store.conversation(int(message_id))
+        unread = [m["id"] for m in items if m["unread"]]
+        if unread:
+            self._store.mark_read_many(unread)
+        for m in items:
+            m["unread"] = False
+        return _ok(items=items, was_unread=unread)
+
+    def avatars(self, addrs):
+        """Loghi e foto già pronti per questi indirizzi; gli altri arrivano con l'evento "avatars"."""
+        try:
+            return _ok(map=self._avatars.lookup(list(addrs or [])[:500]))
+        except Exception as e:  # noqa: BLE001
+            log.warning("avatars: %s", e)
+            return _ok(map={})
 
     @_guard
     def search(self, q):

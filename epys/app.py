@@ -251,5 +251,13 @@ def main(argv=None) -> int:
     return 0
 
 
+def _exit_now(code: int) -> None:
+    """Uscita garantita. Le scritture su posta.db sono transazioni già chiuse a questo punto; senza questo, un
+    download in corso (thread di rete in attesa di Google) può tenere vivo il processo per minuti e Fabrica
+    crede che Epys non si sia chiuso."""
+    logging.shutdown()
+    os._exit(code)
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    _exit_now(main() or 0)

@@ -24,7 +24,9 @@ from pathlib import Path
 from epys.providers.base import AuthRevoked, Offline
 
 SCOPES = ["https://www.googleapis.com/auth/gmail.modify", "https://www.googleapis.com/auth/gmail.send",
-          "https://www.googleapis.com/auth/calendar.events", "openid", "email"]
+          "https://www.googleapis.com/auth/calendar.events", "openid", "email", "profile",
+          # foto dei mittenti: i tuoi contatti e gli «altri contatti» (chi ti scrive), solo lettura
+          "https://www.googleapis.com/auth/contacts.readonly", "https://www.googleapis.com/auth/contacts.other.readonly"]
 
 
 def _auth_url() -> str:

@@ -14,14 +14,15 @@ def reset():
     S.update(msgs={}, order=[], hist=100, events=[], tokens={"good"}, min_hist=0, labels=[
         {"id": "INBOX", "name": "INBOX", "type": "system"}, {"id": "SENT", "name": "SENT", "type": "system"},
         {"id": "UNREAD", "name": "UNREAD", "type": "system"}, {"id": "CATEGORY_SOCIAL", "name": "x", "type": "system"},
-        {"id": "Label_1", "name": "Commesse/C-018", "type": "user"}], calls=[])
+        {"id": "Label_1", "name": "Commesse/C-018", "type": "user"}], calls=[], rate_left=0, forbid=None)
 
 
-def add(mid, raw, labels=("INBOX", "UNREAD")):
+def add(mid, raw, labels=("INBOX", "UNREAD"), thread=None):
     S["hist"] += 1
     S["msgs"][mid] = (raw, list(labels))
+    S.setdefault("threads", {})[mid] = thread or "t" + mid
     S["order"].insert(0, mid)
-    S["events"].append((S["hist"], {"messagesAdded": [{"message": {"id": mid}}]}))
+    S["events"].append((S["hist"], {"messagesAdded": [{"message": {"id": mid, "threadId": S["threads"][mid]}}]}))
 
 
 def delete(mid):
@@ -52,6 +53,12 @@ class H(BaseHTTPRequestHandler):
         u = urllib.parse.urlparse(self.path)
         q = dict(urllib.parse.parse_qsl(u.query))
         S["calls"].append(u.path)
+        if S["rate_left"] > 0:
+            S["rate_left"] -= 1
+            return self._j(403, {"error": {"code": 403, "message": "User-rate limit exceeded.",
+                                           "errors": [{"reason": "userRateLimitExceeded"}]}})
+        if S["forbid"]:
+            return self._j(403, {"error": {"code": 403, "message": S["forbid"], "errors": [{"reason": "forbidden"}]}})
         tok = self.headers.get("Authorization", "").replace("Bearer ", "")
         if tok not in S["tokens"]:
             return self._j(401, {"error": {"code": 401}})
@@ -64,7 +71,7 @@ class H(BaseHTTPRequestHandler):
             start = int(q.get("pageToken", 0))
             n = int(q.get("maxResults", 100))
             ids = S["order"][start:start + n]
-            r = {"messages": [{"id": i} for i in ids]}
+            r = {"messages": [{"id": i, "threadId": S.get("threads", {}).get(i, "t" + i)} for i in ids]}
             if start + n < len(S["order"]):
                 r["nextPageToken"] = str(start + n)
             return self._j(200, r)
@@ -73,7 +80,7 @@ class H(BaseHTTPRequestHandler):
             if m.group(1) not in S["msgs"]:
                 return self._j(404, {})
             raw, labels = S["msgs"][m.group(1)]
-            r = {"id": m.group(1), "labelIds": labels}
+            r = {"id": m.group(1), "labelIds": labels, "threadId": S.get("threads", {}).get(m.group(1), "t" + m.group(1))}
             if q.get("format") == "raw":
                 r["raw"] = base64.urlsafe_b64encode(raw).decode().rstrip("=")
             return self._j(200, r)

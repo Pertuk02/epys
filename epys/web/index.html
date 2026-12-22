@@ -16,7 +16,7 @@
     <input id="q" autocomplete="off" spellcheck="false" data-i18n-ph="search_ph"><kbd>Ctrl K</kbd>
   </div>
   <div class="tb-right">
-    <button class="sync-pill" id="syncPill" data-i18n-title="sync_now"><i class="dot"></i><span id="syncText"></span></button>
+    <button class="sync-pill" id="syncPill" data-i18n-title="sync_now"><i class="dot"></i><span id="syncText"></span><i class="pbar"><b id="syncBar"></b></i></button>
     <button class="icon-btn" id="themeBtn" data-i18n-title="theme"><svg viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
     <div class="win">
       <button id="wMin" aria-label="min"><svg viewBox="0 0 12 12"><path d="M2 6h8"/></svg></button>
@@ -48,8 +48,10 @@
     <div class="msg" id="msg" hidden>
       <div class="msg-head">
         <h1 id="mSubject"></h1>
+        <div class="conv-head" id="convHead" hidden></div>
+        <div class="conv" id="conv" hidden></div>
         <div class="msg-meta">
-          <div class="avatar" id="mAvatar"></div>
+          <div id="mAvatar"></div>
           <div class="who"><div><b id="mFrom"></b> <span class="addr" id="mAddr"></span></div>
             <div class="to" id="mTo"></div></div>
           <div class="when"><div id="mDate"></div><div class="acc-tag" id="mAcc"></div></div>

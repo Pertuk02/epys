@@ -114,3 +114,50 @@ def test_avatars_endpoint_and_toggle(api):
     api.set("sender_pics", False)
     assert api.avatars(["amico@gmail.com"])["map"] == {}
     assert api.state()["accounts"] == [] and api.state()["settings"]["sender_pics"] is False
+
+
+def test_org_endpoints(api):
+    b = Box()
+    b.add("INBOX", msg(oggetto="C-018 telaio", da="Marco <marco@rossimecc.it>", testo="Puoi mandarmi la WPS-114?", mid="<a@x>"))
+    b.add("INBOX", msg(oggetto="Re: C-018 telaio", da="Marco <marco@rossimecc.it>", testo="grazie", mid="<b@x>", reply="<a@x>"))
+    b.add("INBOX", msg(oggetto="Offerte", da="Shop <shop@negozio.it>", extra={"List-Unsubscribe": "<x>"}, mid="<c@x>"))
+    b.add("INBOX", msg(oggetto="Altro su C-018", da="Luca <luca@rossimecc.it>", testo="ok", mid="<d@x>"))
+    api._imap_connect = b.client
+    api.add_imap("ale@esempio.it", b.password, "imap.esempio.it")
+    assert wait(lambda: len(api.messages()["items"]) == 3)
+    api._analyzer.run_all()
+    news = api.messages(filter="news")["items"]
+    assert [m["subject"] for m in news] == ["Offerte"] and news[0]["cat"] == "newsletter"
+    # correzione con regola sul dominio
+    r = api.correct(news[0]["id"], "notifica", "domain")
+    assert r["ok"] and api.messages(filter="news")["items"] == []
+    assert api.rules_list()["rules"][0]["value"] == "negozio.it"
+    assert api.correct(news[0]["id"], "notifica", "domain")["ok"]
+    # commesse: proposta, conferma, togli a mano
+    pr = api.projects()
+    assert pr["proposals"][0]["key"] == "C-018"
+    pid = api.project_confirm("code", "C-018", "Telaio")["id"]
+    conv = next(m for m in api.messages()["items"] if m["n"] == 2)
+    assert api.project_assign(conv["id"], pid, False)["projects"] == []
+    assert api.project(pid)["project"]["n"] == 1
+    assert api.project_assign(conv["id"], pid, True)["projects"] == [pid]
+    assert api.message(conv["id"])["message"]["projects"] == [pid]
+    t = api.today()
+    assert t["ok"] and isinstance(t["reply"], list)
+    assert api.people()["items"][0]["addr"] == "marco@rossimecc.it"
+    # regola cancellata: l'email torna a essere analizzata
+    api.rule_delete(api.rules_list()["rules"][0]["id"])
+    api._analyzer.run_all()
+    assert api.messages(filter="news")["items"][0]["subject"] == "Offerte"
+
+
+def test_private_domain_rule_refused(api):
+    b = Box()
+    b.add("INBOX", msg(oggetto="Ciao", da="Amico <amico@gmail.com>", mid="<z@x>"))
+    api._imap_connect = b.client
+    api.add_imap("ale@esempio.it", b.password, "imap.esempio.it")
+    assert wait(lambda: api.messages()["items"])
+    api._analyzer.run_all()
+    mid = api.messages()["items"][0]["id"]
+    assert api.correct(mid, "notifica", "domain")["code"] == "private_domain"
+    assert api.correct(mid, "notifica", "sender")["ok"]

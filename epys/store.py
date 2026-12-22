@@ -15,7 +15,7 @@ from pathlib import Path
 
 from epys.mime import Parsed, snippet
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 RAW_MAX = 25 * 1024 * 1024
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS account(
@@ -44,6 +44,19 @@ CREATE TABLE IF NOT EXISTS att(id INTEGER PRIMARY KEY, message INTEGER NOT NULL 
 CREATE INDEX IF NOT EXISTS att_message ON att(message);
 CREATE TABLE IF NOT EXISTS folder(account INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE, fid TEXT NOT NULL,
   name TEXT NOT NULL, kind TEXT NOT NULL DEFAULT '', PRIMARY KEY(account, fid));
+CREATE TABLE IF NOT EXISTS analysis(id INTEGER PRIMARY KEY REFERENCES message(id) ON DELETE CASCADE,
+  cat TEXT NOT NULL, cert TEXT NOT NULL, rule TEXT NOT NULL, asks INTEGER NOT NULL DEFAULT 0, ver INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS analysis_cat ON analysis(cat);
+CREATE TABLE IF NOT EXISTS mdate(message INTEGER NOT NULL REFERENCES message(id) ON DELETE CASCADE, day TEXT NOT NULL,
+  time TEXT, kind TEXT NOT NULL, phrase TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS mdate_day ON mdate(day);
+CREATE INDEX IF NOT EXISTS mdate_message ON mdate(message);
+CREATE TABLE IF NOT EXISTS mdoc(message INTEGER NOT NULL REFERENCES message(id) ON DELETE CASCADE, code TEXT NOT NULL, rev TEXT);
+CREATE INDEX IF NOT EXISTS mdoc_code ON mdoc(code);
+CREATE INDEX IF NOT EXISTS mdoc_message ON mdoc(message);
+CREATE TABLE IF NOT EXISTS mproj(message INTEGER NOT NULL REFERENCES message(id) ON DELETE CASCADE, code TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS mproj_code ON mproj(code);
+CREATE INDEX IF NOT EXISTS mproj_message ON mproj(message);
 CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(subject, sender, body, atts,
   tokenize='unicode61 remove_diacritics 2', prefix='2 3');
 """
@@ -184,6 +197,8 @@ class MailStore:
                                 "cc_json=?, date=?, snippet=?, unread=?, has_att=?, headers=? WHERE id=?", vals + (mid,))
                 self.db.execute("DELETE FROM att WHERE message=?", (mid,))
                 self.db.execute("DELETE FROM fts WHERE rowid=?", (mid,))
+                for t in ("analysis WHERE id", "mdate WHERE message", "mdoc WHERE message", "mproj WHERE message"):
+                    self.db.execute(f"DELETE FROM {t}=?", (mid,))       # contenuto cambiato: da rianalizzare
             else:
                 mid = self.db.execute("INSERT INTO message(msgid, thread, subject, from_name, from_addr, to_json, cc_json, "
                                       "date, snippet, unread, has_att, headers, account, pid) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -251,7 +266,8 @@ class MailStore:
             return [_row(r) for r in self.db.execute(sql, args)]
 
     def conversations(self, account: int | None, folder: str | None, limit: int = 200,
-                      before: tuple[float, int] | None = None) -> list[dict]:
+                      before: tuple[float, int] | None = None, cats: set[str] | None = None,
+                      with_unknown: bool = False) -> list[dict]:
         """Una riga per conversazione, come Gmail. La conversazione compare se almeno una sua email è nella
         vista (cartella/account); la riga mostra l'ultima email della vista, la data è quella dell'ultima
         email della conversazione, `n` le conta tutte (anche le tue risposte), `unread` se ce n'è una da leggere.
@@ -263,14 +279,20 @@ class MailStore:
         if account is not None:
             hit += " WHERE m.account=?"
             args.append(account)
-        vis = "SELECT m.id, m.account, m.thread, m.date FROM message m"
-        vargs = []
+        vis = "SELECT m.id, m.account, m.thread, m.date FROM message m LEFT JOIN analysis an ON an.id=m.id"
+        vargs, vwhere = [], []
         if folder:
             vis += " JOIN msgfolder f ON f.message=m.id AND f.folder=?"
             vargs.append(folder)
         if account is not None:
-            vis += " WHERE m.account=?"
+            vwhere.append("m.account=?")
             vargs.append(account)
+        if cats:
+            q = ",".join("?" * len(cats))
+            vwhere.append(f"(an.cat IN ({q})" + (" OR an.cat IS NULL)" if with_unknown else ")"))
+            vargs += sorted(cats)
+        if vwhere:
+            vis += " WHERE " + " AND ".join(vwhere)
         sql = f"""
         WITH hit AS ({hit}),
         conv AS (SELECT m.account, m.thread, max(m.date) last, count(*) n, max(m.unread) unread
@@ -295,7 +317,14 @@ class MailStore:
             d = _row(r)
             d.update(date=r[12], n=r[13], unread=bool(r[14]))
             out.append(d)
-        return out
+        return self.with_cats(out)
+
+    def with_cats(self, rows: list[dict]) -> list[dict]:
+        got = self.cats_for([r["id"] for r in rows])
+        for r in rows:
+            c = got.get(r["id"])
+            r["cat"], r["cert"] = (c[0], c[1]) if c else ("", "")
+        return rows
 
     def conversation(self, message_id: int) -> list[dict]:
         """Tutte le email della conversazione di `message_id`, dalla più vecchia."""
@@ -303,11 +332,118 @@ class MailStore:
             rows = self.db.execute(f"SELECT {LIST_COLS} FROM message m JOIN account a ON a.id=m.account "
                                    "JOIN message x ON x.id=? AND x.account=m.account AND x.thread=m.thread "
                                    "ORDER BY m.date, m.id", (message_id,)).fetchall()
-        return [_row(r) for r in rows]
+        return self.with_cats([_row(r) for r in rows])
 
     def mark_read_many(self, ids: list[int]) -> None:
         with self.lock:
             self.db.executemany("UPDATE message SET unread=0 WHERE id=?", [(i,) for i in ids])
+
+    # ------------------------------------------------------------------ analisi (regole della tappa 2)
+    def to_analyze(self, version: int, limit: int = 300) -> list[dict]:
+        """Email senza analisi o analizzate con regole vecchie, dalla più recente."""
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT m.id, m.account, m.pid, m.thread, m.msgid, m.subject, m.from_name, m.from_addr, m.to_json, "
+                "m.cc_json, m.date, m.headers, b.text, "
+                "(SELECT group_concat(folder, char(1)) FROM msgfolder f WHERE f.message=m.id), "
+                "(SELECT group_concat(name, char(1)) FROM att WHERE att.message=m.id), "
+                "(SELECT count(*) FROM att WHERE att.message=m.id AND (ctype='text/calendar' OR lower(name) LIKE '%.ics')) "
+                "FROM message m LEFT JOIN body b ON b.id=m.id LEFT JOIN analysis an ON an.id=m.id "
+                "WHERE an.id IS NULL OR an.ver < ? ORDER BY m.date DESC LIMIT ?", (version, limit)).fetchall()
+        return [{"id": r[0], "account": r[1], "pid": r[2], "thread": r[3], "msgid": r[4], "subject": r[5],
+                 "from_name": r[6], "from_addr": r[7], "to": json.loads(r[8]), "cc": json.loads(r[9]), "date": r[10],
+                 "headers": json.loads(r[11] or "{}"), "text": r[12] or "", "folders": (r[13] or "").split("\x01") if r[13] else [],
+                 "att_names": (r[14] or "").split("\x01") if r[14] else [], "has_ics": bool(r[15])} for r in rows]
+
+    def save_analysis(self, results: list[dict]) -> None:
+        """results: {id, cat, cert, rule, asks, ver, dates: [...], docs: [...], projects: [...]}."""
+        with self.tx():
+            for r in results:
+                if not self.db.execute("SELECT 1 FROM message WHERE id=?", (r["id"],)).fetchone():
+                    continue                                    # cancellata nel frattempo
+                self.db.execute("INSERT OR REPLACE INTO analysis(id, cat, cert, rule, asks, ver) VALUES(?,?,?,?,?,?)",
+                                (r["id"], r["cat"], r["cert"], r["rule"], int(r.get("asks", 0)), r["ver"]))
+                for t in ("mdate", "mdoc", "mproj"):
+                    self.db.execute(f"DELETE FROM {t} WHERE message=?", (r["id"],))
+                self.db.executemany("INSERT INTO mdate(message, day, time, kind, phrase) VALUES(?,?,?,?,?)",
+                                    [(r["id"], d["day"], d.get("time"), d["kind"], d.get("phrase", "")) for d in r.get("dates", [])])
+                self.db.executemany("INSERT INTO mdoc(message, code, rev) VALUES(?,?,?)",
+                                    [(r["id"], d["code"], d.get("rev")) for d in r.get("docs", [])])
+                self.db.executemany("INSERT INTO mproj(message, code) VALUES(?,?)",
+                                    [(r["id"], c) for c in r.get("projects", [])])
+
+    def set_category(self, ids: list[int], cat: str, cert: str, rule: str) -> None:
+        with self.lock:
+            self.db.executemany("UPDATE analysis SET cat=?, cert=?, rule=? WHERE id=?", [(cat, cert, rule, i) for i in ids])
+
+    def invalidate_analysis(self, ids: list[int] | None = None) -> None:
+        with self.lock:
+            if ids is None:
+                self.db.execute("UPDATE analysis SET ver=0")
+            else:
+                self.db.executemany("UPDATE analysis SET ver=0 WHERE id=?", [(i,) for i in ids])
+
+    def analysis_progress(self) -> tuple[int, int]:
+        with self.lock:
+            done = self.db.execute("SELECT count(*) FROM analysis").fetchone()[0]
+            total = self.db.execute("SELECT count(*) FROM message").fetchone()[0]
+        return done, total
+
+    def sent_to(self, me: set[str]) -> dict[str, int]:
+        """Indirizzo -> quante email gli hai scritto (da qualsiasi tua casella)."""
+        out: dict[str, int] = {}
+        if not me:
+            return out
+        q = ",".join("?" * len(me))
+        with self.lock:
+            rows = self.db.execute(f"SELECT to_json, cc_json FROM message WHERE lower(from_addr) IN ({q})", list(me)).fetchall()
+        for to, cc in rows:
+            for _, a in json.loads(to) + json.loads(cc):
+                a = (a or "").lower()
+                if a and a not in me:
+                    out[a] = out.get(a, 0) + 1
+        return out
+
+    def ids_where(self, field: str, value: str) -> list[int]:
+        """Email che una tua regola riguarda: mittente esatto, dominio, parola nell'oggetto."""
+        v = value.lower()
+        with self.lock:
+            if field == "sender":
+                rows = self.db.execute("SELECT id FROM message WHERE lower(from_addr)=?", (v,))
+            elif field == "domain":
+                rows = self.db.execute("SELECT id FROM message WHERE lower(from_addr) LIKE ? OR lower(from_addr) LIKE ?",
+                                       (f"%@{v}", f"%.{v}"))
+            else:
+                rows = self.db.execute("SELECT id FROM message WHERE instr(lower(subject), ?) > 0", (v,))
+            return [r[0] for r in rows]
+
+    def cats_for(self, ids: list[int]) -> dict[int, tuple[str, str, str]]:
+        out = {}
+        with self.lock:
+            for i in range(0, len(ids), 500):
+                part = ids[i:i + 500]
+                q = ",".join("?" * len(part))
+                for r in self.db.execute(f"SELECT id, cat, cert, rule FROM analysis WHERE id IN ({q})", part):
+                    out[r[0]] = (r[1], r[2], r[3])
+        return out
+
+    def ref(self, message_id: int) -> tuple[str, str] | None:
+        """(indirizzo della casella, pid): il riferimento stabile che usa organizzazione.db."""
+        with self.lock:
+            r = self.db.execute("SELECT a.address, m.pid FROM message m JOIN account a ON a.id=m.account WHERE m.id=?",
+                                (message_id,)).fetchone()
+        return (r[0], r[1]) if r else None
+
+    def by_ref(self, address: str, pid: str) -> int | None:
+        with self.lock:
+            r = self.db.execute("SELECT m.id FROM message m JOIN account a ON a.id=m.account WHERE a.address=? AND m.pid=?",
+                                (address, pid)).fetchone()
+        return r[0] if r else None
+
+    def query(self, sql: str, args=()) -> list[tuple]:
+        """Lettura libera per le viste della tappa 2 (organizer.py)."""
+        with self.lock:
+            return self.db.execute(sql, args).fetchall()
 
     def get(self, message_id: int) -> dict | None:
         with self.lock:
@@ -346,7 +482,7 @@ class MailStore:
                                        "ORDER BY m.date DESC LIMIT ?", (fq, limit)).fetchall()
             except sqlite3.OperationalError:
                 return []
-        return [_row(r) for r in rows]
+        return self.with_cats([_row(r) for r in rows])
 
     def mark_read(self, message_id: int) -> None:
         with self.lock:

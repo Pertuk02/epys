@@ -13,6 +13,8 @@ from pathlib import Path
 
 from epys import mime, oauth, paths
 from epys.avatars import Avatars, PeopleSync
+from epys.organizer import Analyzer, Backups, OrgStore, Views
+from epys import rules
 from epys.providers.base import AuthRevoked, Offline, ProviderError
 from epys.providers.gmail import GmailProvider
 from epys.providers.imap import ImapProvider
@@ -67,6 +69,10 @@ class Api:
         self._hub = SyncHub(self._store, self._notify, self._provider)
         self._shown: set[int] = set()
         self._avatars = Avatars(paths.cache_dir() / "loghi", self._notify, enabled=lambda: bool(self._settings.get("sender_pics")))
+        self._org = OrgStore(paths.data_dir() / "organizzazione.db")
+        self._views = Views(self._store, self._org, self._me)
+        self._analyzer = Analyzer(self._store, self._org, self._me, self._notify)
+        self._backups = Backups(self._org, lambda: str(self._settings.get("backup_dir") or ""), self._notify)
         self._people = PeopleSync(self._avatars, self._google_accounts,
                                   on_status=lambda aid, st: self._notify("photos_status", {"account": aid, "status": st}))
 
@@ -74,7 +80,12 @@ class Api:
     def attach(self, window):
         self._window = window
 
+    def _me(self) -> set[str]:
+        return {a["address"].lower() for a in self._store.accounts()}
+
     def _notify(self, kind: str, data: dict) -> None:
+        if kind == "mail_changed" and getattr(self, "_analyzer", None):
+            self._analyzer.poke()
         if self._window:
             try:
                 self._window.evaluate_js(f"window.Epys && Epys.on({json.dumps(kind)}, {json.dumps(data)})")
@@ -115,12 +126,16 @@ class Api:
     def start_sync(self) -> None:
         threading.Thread(target=self._hub.start_all, daemon=True).start()
         self._people.start()
+        self._analyzer.start()
+        self._backups.start()
 
     def _google_accounts(self):
         return [(a["id"], a["address"], self._token_getter(a["id"])) for a in self._store.accounts()
                 if a["kind"] == "gmail_api" and a["state"] != "reconnect"]
 
     def shutdown(self) -> None:
+        self._analyzer.stop()
+        self._backups.stop_ev.set()
         self._hub.stop_all()
 
     # ------------------------------------------------------------ fornitori
@@ -298,9 +313,12 @@ class Api:
 
     # ------------------------------------------------------------ posta
     @_guard
-    def messages(self, account_id=None, folder=None, before=None):
+    def messages(self, account_id=None, folder=None, before=None, filter=None):
         b = (float(before[0]), int(before[1])) if before else None
-        rows = self._store.conversations(int(account_id) if account_id not in (None, "") else None, folder or None, 200, b)
+        cats, unknown = {"main": (rules.PRINCIPALE, True), "people": (rules.PERSONE, False),
+                         "notif": ({"notifica"}, False), "news": ({"newsletter"}, False)}.get(filter or "", (None, False))
+        rows = self._store.conversations(int(account_id) if account_id not in (None, "") else None, folder or None, 200, b,
+                                         cats=cats, with_unknown=unknown)
         return _ok(items=rows)
 
     @_guard
@@ -347,6 +365,9 @@ class Api:
             self._shown.add(mid)
         show = mid in self._shown or self._settings.get("show_images") == "always"
         m["html_safe"], m["images_blocked"] = self._html(m, show)
+        c = self._store.cats_for([mid]).get(mid)
+        m["cat"], m["cert"], m["rule"] = c if c else ("", "", "")
+        m["projects"] = self._views.projects_of(mid)
         m.pop("html", None)
         if m["unread"]:
             self._store.mark_read(mid)                  # solo in Epys: in questa tappa niente modifiche al provider
@@ -400,6 +421,167 @@ class Api:
         if sys.platform == "win32":
             os.startfile(str(f))  # noqa: S606 - apre con il programma predefinito (Folio per i PDF)
         return _ok(path=str(f))
+
+
+    # ------------------------------------------------------------ tappa 2: organizzazione
+    @_guard
+    def today(self):
+        return _ok(**self._views.today())
+
+    @_guard
+    def todo(self, key, state, days=None):
+        until = 0.0
+        if state == "snooze":
+            from datetime import datetime, timedelta
+            start = datetime.now().replace(hour=7, minute=0, second=0, microsecond=0)
+            until = (start + timedelta(days=int(days or 1))).timestamp()
+        self._org.set_todo(str(key), state or None, until)
+        return _ok()
+
+    @_guard
+    def correct(self, message_id, cat, scope="one"):
+        """Cambia il tipo di un'email. scope: one (solo questa), sender, domain (regola per le prossime)."""
+        mid = int(message_id)
+        if cat not in rules.CATS:
+            return _err("bad_cat")
+        m = self._store.get(mid)
+        ref = self._store.ref(mid)
+        if not m or not ref:
+            return _err("not_found")
+        if scope == "one":
+            self._org.set_override(ref[0], ref[1], cat)
+            self._store.set_category([mid], cat, "certa", "Tua correzione su questa email")
+            n = 1
+        else:
+            field = "sender" if scope == "sender" else "domain"
+            value = m["from_addr"].lower() if field == "sender" else m["from_addr"].lower().split("@")[-1]
+            if field == "domain" and value in rules.PRIVATI:
+                return _err("private_domain", "Per gli indirizzi personali la regola vale solo per il mittente.")
+            self._org.add_rule(field, value, cat)
+            me = self._me()
+            ids = self._store.ids_where(field, value)
+            label = {"sender": "mittente", "domain": "dominio"}[field]
+            overrides = self._org.overrides()
+            keep = []
+            for i in ids:
+                r = self._store.ref(i)
+                g = self._store.get(i)
+                if not r or not g or (r[0], r[1]) in overrides or g["from_addr"].lower() in me:
+                    continue
+                keep.append(i)
+            self._store.set_category(keep, cat, "certa", f"Tua regola: {label} «{value}»")
+            n = len(keep)
+        self._notify("org_changed", {"corrected": n})
+        return _ok(changed=n)
+
+    @_guard
+    def rules_list(self):
+        return _ok(rules=self._org.rules())
+
+    @_guard
+    def rule_delete(self, rule_id):
+        r = self._org.delete_rule(int(rule_id))
+        if r:
+            self._store.invalidate_analysis(self._store.ids_where(r["field"], r["value"]))
+            self._analyzer.poke()
+        return _ok()
+
+    @_guard
+    def people(self, q=""):
+        return _ok(items=self._views.people(str(q or "")))
+
+    @_guard
+    def person(self, addr):
+        p = self._views.person(str(addr))
+        return _ok(person=p) if p else _err("not_found")
+
+    @_guard
+    def projects(self):
+        got = self._views.projects()
+        for p in got["active"]:
+            p.pop("ids", None)
+        return _ok(**got)
+
+    @_guard
+    def project(self, project_id):
+        p = self._views.project(int(project_id))
+        return _ok(project=p) if p else _err("not_found")
+
+    @_guard
+    def project_confirm(self, kind, key, name=""):
+        return _ok(id=self._org.add_project(kind, key, name or key, "active"))
+
+    @_guard
+    def project_dismiss(self, kind, key):
+        self._org.add_project(kind, key, key, "dismissed")
+        return _ok()
+
+    @_guard
+    def project_new(self, name):
+        name = str(name or "").strip()
+        if not name:
+            return _err("missing", "Serve un nome.")
+        import secrets as _s
+        return _ok(id=self._org.add_project("manual", _s.token_hex(6), name, "active"))
+
+    @_guard
+    def project_rename(self, project_id, name):
+        self._org.rename_project(int(project_id), str(name or ""))
+        return _ok()
+
+    @_guard
+    def project_delete(self, project_id):
+        self._org.delete_project(int(project_id))
+        return _ok()
+
+    @_guard
+    def project_assign(self, message_id, project_id, on=True):
+        """Aggiunge o toglie a mano un'email (tutta la sua conversazione) da una commessa."""
+        pid = int(project_id)
+        conv = self._store.conversation(int(message_id))
+        for m in conv:
+            ref = self._store.ref(m["id"])
+            if ref:
+                self._org.link(pid, ref[0], ref[1], None)      # si riparte dalla regola automatica
+        ids = next((p["ids"] for p in self._views.projects()["active"] if p["id"] == pid), [])
+        for m in conv:
+            ref = self._store.ref(m["id"])
+            if not ref:
+                continue
+            if on and m["id"] not in ids:
+                self._org.link(pid, ref[0], ref[1], "manual")
+            elif not on and m["id"] in ids:
+                self._org.link(pid, ref[0], ref[1], "excluded")
+        return _ok(projects=self._views.projects_of(int(message_id)))
+
+    @_guard
+    def docs(self, q=""):
+        return _ok(items=self._views.docs(str(q or "")))
+
+    @_guard
+    def doc(self, code):
+        return _ok(**self._views.doc(str(code)))
+
+    def backup_pick(self):
+        import webview
+        got = self._window.create_file_dialog(webview.FOLDER_DIALOG)
+        if not got:
+            return _err("cancelled")
+        folder = got if isinstance(got, str) else got[0]
+        self._settings.save({"backup_dir": folder})
+        return self.backup_now()
+
+    @_guard
+    def backup_now(self):
+        r = self._backups.run()
+        return _ok(**r, settings=dict(self._settings))
+
+    def backup_info(self):
+        try:
+            last = json.loads(self._org.meta("last_backup", "{}"))
+        except ValueError:
+            last = {}
+        return _ok(folder=self._settings.get("backup_dir") or "", last=last)
 
 
 def _safe_name(name: str) -> str:

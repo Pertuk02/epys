@@ -9,7 +9,6 @@
 <header class="titlebar" id="titlebar"><div class="tb-drag"></div>
   <div class="brand">
     <svg class="logo" viewBox="200 260 624 504" aria-hidden="true"><defs><linearGradient id="lgInk" x1="0.15" y1="0.1" x2="0.85" y2="0.95"><stop offset="0" stop-color="#FFD25A"/><stop offset="1" stop-color="#FF8A3D"/></linearGradient></defs><rect x="226" y="290" width="572" height="444" rx="72" fill="none" stroke="url(#lgInk)" stroke-width="78"/><path d="M270 340 L512 528 L754 340" fill="none" stroke="url(#lgInk)" stroke-width="78" stroke-linecap="round" stroke-linejoin="round"/><circle cx="512" cy="540" r="66" fill="#fff" fill-opacity=".92" stroke="none"/></svg>
-    <span class="name">Epys</span><span class="ver" id="ver"></span>
   </div>
   <div class="tb-search">
     <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg>
@@ -29,6 +28,8 @@
 <main class="layout" id="layout">
   <aside class="side">
     <nav class="views" id="views"></nav>
+    <div class="side-sec" data-i18n="organize"></div>
+    <nav class="views" id="orgViews"></nav>
     <div class="side-sec" data-i18n="accounts"></div>
     <div class="accs" id="accs"></div>
     <div class="side-foot">
@@ -40,6 +41,7 @@
   <section class="list">
     <div class="list-head"><h2 id="listTitle"></h2><span class="count" id="listCount"></span>
       <button class="icon-btn" id="refresh" data-i18n-title="sync_now"><svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.6-6.4M21 4v5h-5"/></svg></button></div>
+    <div class="chips" id="chips"></div>
     <div class="rows" id="rows" tabindex="0"></div>
   </section>
 
@@ -47,7 +49,9 @@
     <div class="empty" id="readerEmpty"><svg class="empty-mark" viewBox="0 0 48 48"><rect x="7" y="11" width="34" height="26" rx="5"/><path d="M10 14l14 11 14-11"/></svg><p data-i18n="pick_message"></p></div>
     <div class="msg" id="msg" hidden>
       <div class="msg-head">
+        <button class="back-card link" id="backCard" hidden></button>
         <h1 id="mSubject"></h1>
+        <div class="msg-tags" id="mTags"></div>
         <div class="conv-head" id="convHead" hidden></div>
         <div class="conv" id="conv" hidden></div>
         <div class="msg-meta">
@@ -61,6 +65,7 @@
       <div class="atts" id="atts"></div>
       <iframe id="body" sandbox="allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer"></iframe>
     </div>
+    <div class="card-view" id="cardView" hidden></div>
   </section>
 </main>
 

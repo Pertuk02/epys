@@ -81,6 +81,8 @@ window.Epys = {
       case "avatars": applyAvatars(d); break;
       case "photos_status": onPhotosStatus(d); break;
       case "mail_changed": scheduleReload(); break;
+      case "org_changed": scheduleOrg(); break;
+      case "backup_failed": toast(t("bk_fail", { d: d.detail }), true); break;
       case "account_added": closeModal(); toast(t("added", { a: d.address })); reloadAccounts(); break;
       case "account_error": onGoogleError(d); break;
       case "maxstate": showMax(d.max); break;
@@ -101,12 +103,21 @@ const ICON = {
   folder: '<svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
   clip: '<svg viewBox="0 0 24 24"><path d="M21 11l-8.5 8.5a5 5 0 0 1-7-7L14 4a3.5 3.5 0 0 1 5 5l-8.5 8.5a2 2 0 0 1-3-3L15 7"/></svg>',
   file: '<svg viewBox="0 0 24 24"><path d="M14 3H6v18h12V7z"/><path d="M14 3v4h4"/></svg>',
+  today: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>',
+  people: '<svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0"/><circle cx="17" cy="9" r="2.5"/><path d="M16 14.2a5 5 0 0 1 5.5 5"/></svg>',
+  projects: '<svg viewBox="0 0 24 24"><rect x="3" y="7" width="18" height="13" rx="2"/><path d="M8 7V5a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2M3 13h18"/></svg>',
+  docs: '<svg viewBox="0 0 24 24"><path d="M14 3H6v18h12V7z"/><path d="M14 3v4h4M9 12h6M9 16h6"/></svg>',
 };
+const ORG_KINDS = ["today", "people", "projects", "docs"];
 function paintViews() {
   const unread = S.accounts.reduce((n, a) => n + (a.unread || 0), 0);
   const v = [["inbox", "v_inbox", unread], ["sent", "v_sent", 0], ["all", "v_all", 0]];
   $("#views").innerHTML = v.map(([id, k, n]) => `<button class="nav ${view.kind === "view" && view.id === id ? "active" : ""}" data-view="${id}">${ICON[id]}<span class="lbl">${t(k)}</span>${n ? `<span class="n">${n}</span>` : ""}</button>`).join("");
   $$("#views .nav").forEach(b => b.onclick = () => go({ kind: "view", id: b.dataset.view }));
+  const o = [["people", "v_people"], ["projects", "v_projects"], ["docs", "v_docs"]];
+  $("#views").insertAdjacentHTML("afterbegin", `<button class="nav ${view.kind === "today" ? "active" : ""}" data-org="today">${ICON.today}<span class="lbl">${t("v_today")}</span>${S.todayN ? `<span class="n">${S.todayN}</span>` : ""}</button>`);
+  $("#orgViews").innerHTML = o.map(([id, k]) => `<button class="nav ${view.kind === id ? "active" : ""}" data-org="${id}">${ICON[id]}<span class="lbl">${t(k)}</span></button>`).join("");
+  $$("[data-org]").forEach(b => b.onclick = () => go({ kind: b.dataset.org }));
 }
 function folderName(f) { const k = "f_" + f.id; return I18N[lang][k] ? t(k) : f.name; }
 function paintAccounts() {
@@ -175,12 +186,24 @@ function viewTitle() {
   const f = a && a.folders.find(x => x.id === view.folder);
   return `${a ? (a.name || a.address) : ""} · ${f ? folderName(f) : t("f_" + view.folder)}`;
 }
-function go(v) { view = v; selId = null; paintAccounts(); loadList(false); }
+function go(v) {
+  if (v.kind !== "search" && !ORG_KINDS.includes(v.kind) && v.filter === undefined) v.filter = view.filter || "all";
+  view = v; selId = null; cur = null; paintAccounts();
+  $("#msg").hidden = true; $("#cardView").hidden = true; $("#readerEmpty").hidden = false;
+  if (ORG_KINDS.includes(v.kind)) loadOrg(); else { paintChips(); loadList(false); }
+}
+function paintChips() {
+  if (view.kind === "search") { $("#chips").innerHTML = ""; return; }
+  const f = view.filter || "all";
+  $("#chips").innerHTML = ["all", "main", "people", "notif", "news"].map(k => `<button class="chip ${f === k ? "on" : ""}" data-f="${k}">${t("f_" + k)}</button>`).join("");
+  $$("#chips .chip").forEach(b => b.onclick = () => { view.filter = b.dataset.f; paintChips(); loadList(false); });
+}
 async function loadList(keep) {
+  if (ORG_KINDS.includes(view.kind)) return loadOrg(keep);
   if (loading) return;
   loading = true;
   try {
-    const r = view.kind === "search" ? await api.search(view.q) : await api.messages(...viewArgs(), null);
+    const r = view.kind === "search" ? await api.search(view.q) : await api.messages(...viewArgs(), null, view.filter || "all");
     if (!r.ok) { toast(errText(r), true); return; }
     items = r.items; done = view.kind === "search" || r.items.length < 200;
     if (!keep) selId = null;
@@ -191,7 +214,7 @@ async function loadMore() {
   if (done || loading || !items.length) return;
   loading = true;
   const last = items[items.length - 1];
-  const r = await api.messages(...viewArgs(), [last.date, last.id]);
+  const r = await api.messages(...viewArgs(), [last.date, last.id], view.filter || "all");
   loading = false;
   if (r.ok) { items = items.concat(r.items); done = r.items.length < 200; paintList(); }
 }
@@ -208,7 +231,7 @@ function paintList() {
     <i class="bar" style="background:${esc(m.color)}"></i>${avHtml(m.from_addr, m.from_name)}
     <div class="from"><span class="nm">${esc(m.from_name || m.from_addr)}</span>${m.n > 1 ? `<span class="cnt">${m.n}</span>` : ""}</div><div class="date">${shortDate(m.date)}</div>
     <div class="subj">${esc(m.subject || t("no_subject"))}</div>
-    <div class="snip">${m.has_att ? ICON.clip : ""}<span>${esc(m.snippet)}</span></div></div>`).join("")
+    <div class="snip">${catTag(m)}${m.has_att ? ICON.clip : ""}<span>${esc(m.snippet)}</span></div></div>`).join("")
     + (done ? "" : `<button class="more" id="more">${t("load_more")}</button>`);
   $$(".row", rows).forEach(r => r.onclick = () => openMsg(+r.dataset.id));
   wantAvatars(items.map(m => m.from_addr));
@@ -216,7 +239,7 @@ function paintList() {
 }
 $("#rows").addEventListener("scroll", e => { const el = e.target; if (el.scrollTop + el.clientHeight > el.scrollHeight - 300) loadMore(); });
 $("#rows").addEventListener("keydown", e => {
-  if (!["ArrowDown", "ArrowUp", "Enter"].includes(e.key) || !items.length) return;
+  if (ORG_KINDS.includes(view.kind) || !["ArrowDown", "ArrowUp", "Enter"].includes(e.key) || !items.length) return;
   e.preventDefault();
   let i = items.findIndex(m => m.id === selId);
   if (e.key === "ArrowDown") i = Math.min(items.length - 1, i + 1);
@@ -229,7 +252,8 @@ $("#rows").addEventListener("keydown", e => {
 // Una riga dell'elenco è una conversazione: si apre l'ultima email (nella ricerca, quella trovata) e sopra
 // compaiono le altre, una riga ciascuna; un clic le apre.
 let conv = [];
-async function openMsg(id) {
+async function openMsg(id, keepBack = false) {
+  if (!keepBack) backTo = null;
   selId = id;
   $$(".row").forEach(r => r.classList.toggle("sel", +r.dataset.id === id));
   const r = await api.conversation(id);
@@ -255,7 +279,9 @@ async function showMsg(id, showImages = false) {
   const r = await api.message(id, showImages);
   if (!r.ok) return toast(errText(r), true);
   const m = cur = r.message;
-  $("#readerEmpty").hidden = true; $("#msg").hidden = false;
+  $("#readerEmpty").hidden = true; $("#msg").hidden = false; $("#cardView").hidden = true;
+  $("#backCard").hidden = !backTo; if (backTo) $("#backCard").textContent = t("back_to", { n: backTo.title });
+  paintMsgTags(m);
   $("#mSubject").textContent = (conv[0] && conv.length > 1 ? conv[0].subject : m.subject) || t("no_subject");
   paintConv(id);
   const name = m.from_name || m.from_addr;
@@ -288,6 +314,253 @@ $("#body").addEventListener("load", () => {
     }, true);
   } catch {}
 });
+
+// ------------------------------------------------------------------ tappa 2: organizzazione
+function catTag(m) {
+  if (!m.cat || m.cat === "conversazione" || m.cat === "inviata") return "";
+  return `<span class="tag c-${m.cat} ${m.cert === "da_capire" ? "unsure" : ""}">${t("cat_" + m.cat)}</span>`;
+}
+let backTo = null;                        // scheda da cui si è aperta l'email (persona, commessa, documento)
+$("#backCard").onclick = () => backTo && backTo.open();
+function localDay(iso) { const [y, m, d] = iso.split("-").map(Number); return new Date(y, m - 1, d); }
+function dayLabel(iso, time) {
+  const d = localDay(iso), now = new Date(), tm = new Date(now); tm.setDate(now.getDate() + 1);
+  let s = sameDay(d, now) ? t("today") : sameDay(d, tm) ? (lang === "it" ? "domani" : "tomorrow") : d.toLocaleDateString(lang, { weekday: "short", day: "numeric", month: "short" });
+  return time ? `${s} · ${time}` : s;
+}
+function todayIso() { const n = new Date(); return `${n.getFullYear()}-${pad(n.getMonth() + 1)}-${pad(n.getDate())}`; }
+let orgTimer = null;
+function scheduleOrg() {
+  clearTimeout(orgTimer);
+  orgTimer = setTimeout(async () => {
+    await refreshTodayCount();
+    if (ORG_KINDS.includes(view.kind)) loadOrg(true); else if (view.kind !== "search") loadList(true);
+    if (cur && !$("#msg").hidden) { const r = await api.message(cur.id, false); if (r.ok) paintMsgTags(r.message); }
+  }, 900);
+}
+async function refreshTodayCount() {
+  const r = await api.today();
+  if (!r.ok) return null;
+  const ti = todayIso();
+  S.todayN = r.reply.length + r.dates.filter(d => d.day <= ti).length;
+  paintViews();
+  return r;
+}
+function showCard(html) {
+  $("#readerEmpty").hidden = true; $("#msg").hidden = true;
+  const c = $("#cardView"); c.hidden = false; c.innerHTML = html; c.scrollTop = 0;
+  return c;
+}
+function openFromCard(id, title, reopen) { backTo = { title, open: reopen }; openMsg(id, true); }
+function orow(o) {
+  return `<div class="orow ${o.sel ? "sel" : ""}" ${o.attrs || ""}>${o.icon}<div class="t1"><span>${o.t1}</span>${o.tag || ""}</div>
+    <div class="rside">${o.side || ""}</div><div class="t2">${o.t2 || ""}</div>${o.acts ? `<div class="acts">${o.acts}</div>` : ""}</div>`;
+}
+function secH(k, n, extra = "") { return `<div class="sec-h">${t(k)}${n !== null && n !== undefined ? `<span class="n">${n}</span>` : ""}${extra}</div>`; }
+function bindRows(sel, fn) { $$(sel, $("#rows")).forEach(el => el.onclick = e => { if (e.target.closest(".acts")) return; fn(el); }); }
+
+async function loadOrg(keep = false) {
+  $("#listTitle").textContent = t("v_" + view.kind);
+  $("#listCount").textContent = "";
+  if (!keep) { $("#chips").innerHTML = ""; backTo = null; }
+  if (view.kind === "today") return renderToday(await refreshTodayCount());
+  if (view.kind === "people") {
+    if (!keep) searchBox("pp_search", q => { view.q = q; loadOrg(true); });
+    const r = await api.people(view.q || ""); if (r.ok) renderPeople(r.items);
+  }
+  if (view.kind === "projects") { const r = await api.projects(); if (r.ok) { projCache = r.active; renderProjects(r); } }
+  if (view.kind === "docs") {
+    if (!keep) searchBox("dc_search", q => { view.q = q; loadOrg(true); });
+    const r = await api.docs(view.q || ""); if (r.ok) renderDocs(r.items);
+  }
+}
+function searchBox(ph, on) {
+  $("#chips").innerHTML = `<input id="orgQ" placeholder="${esc(t(ph))}" value="${esc(view.q || "")}" autocomplete="off" spellcheck="false">`;
+  let tm = null;
+  $("#orgQ").oninput = e => { clearTimeout(tm); tm = setTimeout(() => on(e.target.value.trim()), 200); };
+}
+
+// ---- Oggi
+function renderToday(d) {
+  if (!d) return;
+  const rows = $("#rows"); let h = "";
+  const [done_, tot] = d.progress || [0, 0];
+  if (tot && done_ < tot) h += `<div class="note-row">${t("td_analyzing", { d: done_, n: tot })}</div>`;
+  const act = (key, id, notmine) => `<button data-done="${esc(key)}">${t("act_done")}</button><button data-snz="${esc(key)}">${t("act_snooze")}</button>${notmine ? `<button data-nm="${esc(key)}" data-mid="${id}">${t("act_notmine")}</button>` : ""}`;
+  const sec = (k, list, row) => { if (list.length) h += secH(k, list.length) + list.map(row).join(""); };
+  sec("td_reply", d.reply, x => orow({ attrs: `data-id="${x.id}"`, icon: avHtml(x.addr, x.who), t1: esc(x.who), side: t("td_days", { n: x.days }),
+    t2: esc(x.subject || t("no_subject")), acts: act(x.key, x.id, true) }));
+  sec("td_wait", d.wait, x => orow({ attrs: `data-id="${x.id}"`, icon: avHtml(x.addr, x.who), t1: esc(x.subject || t("no_subject")),
+    side: t("td_wait_to", { w: esc(x.who), n: x.days }), t2: "", acts: act(x.key, x.id) }));
+  sec("td_dates", d.dates, x => orow({ attrs: `data-id="${x.id}"`, icon: `<div class="dico">${esc(localDay(x.day).toLocaleDateString(lang, { month: "short" }))}<b>${localDay(x.day).getDate()}</b></div>`,
+    t1: esc(x.kind === "invito" ? x.phrase : x.subject || t("no_subject")), tag: `<span class="tag c-${x.kind === "scadenza" ? "richiesta" : "invito"}">${t("k_" + x.kind)}</span>`,
+    side: x.late ? `<span class="late">${t("late")}</span>` : esc(dayLabel(x.day, x.time)), t2: esc(x.kind === "invito" ? x.who : x.phrase), acts: act(x.key, x.id) }));
+  sec("td_docs", d.docs, x => orow({ attrs: `data-id="${x.id}"`, icon: `<div class="dico">${esc(x.code.split("-")[0])}</div>`,
+    t1: esc(x.code) + (x.rev ? ` <small>${esc(x.rev)}</small>` : ""), side: shortDate(x.date), t2: `${esc(x.who)} · ${esc(x.subject || "")}`, acts: act(x.key, x.id) }));
+  if (!d.reply.length && !d.wait.length && !d.dates.length && !d.docs.length) h += `<div class="list-empty">${t("td_empty")}</div>`;
+  rows.innerHTML = h;
+  bindRows(".orow[data-id]", el => { backTo = null; openMsg(+el.dataset.id); });
+  $$("[data-done]", rows).forEach(b => b.onclick = async () => { await api.todo(b.dataset.done, "done"); loadOrg(true); });
+  $$("[data-snz]", rows).forEach(b => b.onclick = () => snoozeForm(b.dataset.snz));
+  $$("[data-nm]", rows).forEach(b => b.onclick = async () => {
+    await api.todo(b.dataset.nm, "notmine"); loadOrg(true);
+    const r = await api.message(+b.dataset.mid, false); if (r.ok) correctForm(r.message, "informativa");
+  });
+  wantAvatars([...d.reply, ...d.wait].map(x => x.addr));
+}
+function snoozeForm(key) {
+  openModal(`<h3>${t("sn_title")}</h3><div class="opts">${[1, 3, 7].map(n => `<button class="opt" data-n="${n}">${t("sn_" + n)}</button>`).join("")}</div>
+    <div class="actions"><button class="btn" id="mCancel">${t("cancel")}</button></div>`);
+  $("#mCancel").onclick = closeModal;
+  $$(".opt[data-n]").forEach(b => b.onclick = async () => { await api.todo(key, "snooze", +b.dataset.n); closeModal(); toast(t("snoozed")); loadOrg(true); });
+}
+
+// ---- Persone
+function renderPeople(list) {
+  $("#rows").innerHTML = list.length ? list.map(p => orow({ attrs: `data-addr="${esc(p.addr)}"`, sel: view.sel === p.addr, icon: avHtml(p.addr, p.name),
+    t1: esc(p.name), side: shortDate(p.last), t2: esc([p.company, t("pp_mails", { r: p.received, s: p.sent })].filter(Boolean).join(" · ")) })).join("")
+    : `<div class="list-empty">${t("pp_none")}</div>`;
+  $("#listCount").textContent = list.length ? String(list.length) : "";
+  bindRows(".orow[data-addr]", el => openPerson(el.dataset.addr));
+  wantAvatars(list.map(p => p.addr));
+}
+const citem = (id, a, b, c = "") => `<div class="it" data-cid="${id}"><span class="a">${a}</span><span class="b">${b}</span>${c ? `<span class="c">${c}</span>` : ""}</div>`;
+async function openPerson(addr) {
+  view.sel = addr; $$(".orow").forEach(r => r.classList.toggle("sel", r.dataset.addr === addr));
+  const r = await api.person(addr); if (!r.ok) return toast(errText(r), true);
+  const p = r.person, re = () => openPerson(addr);
+  let h = `<h1>${avHtml(p.addr, p.name, "big")}${esc(p.name)}</h1><div class="sub">${esc(p.addr)}${p.company ? " · " + esc(p.company) : ""}</div>
+    <div class="kv">${p.phones.length ? `<span>${t("pc_phone")}: <b>${p.phones.map(esc).join(", ")}</b></span>` : ""}
+    <span>${t("pp_mails", { r: `<b>${p.received}</b>`, s: `<b>${p.sent}</b>` })}</span><span>${t("pc_last")}: <b>${shortDate(p.last)}</b></span></div>`;
+  if (p.they_wait.length) h += `<h3>${t("pc_they")}</h3><div class="clist">${p.they_wait.map(x => citem(x.id, esc(x.subject), t("td_days", { n: x.days }))).join("")}</div>`;
+  if (p.you_wait.length) h += `<h3>${t("pc_you")}</h3><div class="clist">${p.you_wait.map(x => citem(x.id, esc(x.subject), t("td_days", { n: x.days }))).join("")}</div>`;
+  if (p.projects.length) h += `<h3>${t("pc_projects")}</h3><div class="pills">${p.projects.map(x => `<span class="pill" data-pr="${x.id}">${esc(x.name)}</span>`).join("")}</div>`;
+  if (p.docs.length) h += `<h3>${t("pc_docs")}</h3><div class="pills">${p.docs.map(x => `<span class="pill" data-doc="${esc(x.code)}">${esc(x.code)}${x.rev ? " " + esc(x.rev) : ""}</span>`).join("")}</div>`;
+  h += `<h3>${t("pc_conv")}</h3><div class="clist">${p.threads.map(x => citem(x.id, esc(x.subject || t("no_subject")), shortDate(x.date))).join("")}</div>`;
+  const c = showCard(h);
+  $$("[data-cid]", c).forEach(el => el.onclick = () => openFromCard(+el.dataset.cid, p.name, re));
+  $$("[data-pr]", c).forEach(el => el.onclick = () => { go({ kind: "projects" }); openProject(+el.dataset.pr); });
+  $$("[data-doc]", c).forEach(el => el.onclick = () => openDoc(el.dataset.doc, { title: p.name, open: re }));
+  wantAvatars([p.addr]);
+}
+
+// ---- Commesse
+function renderProjects(d) {
+  let h = "";
+  if (d.proposals.length) h += secH("pr_props", d.proposals.length) + d.proposals.map(x => orow({ icon: `<div class="dico">${ICON.projects}</div>`,
+    t1: esc(x.name), t2: x.kind === "label" ? t("pr_label", { n: x.n }) : t("pr_props_d", { n: x.n, c: x.threads }),
+    side: `<span class="prop"><button class="btn small primary" data-ok="${esc(x.kind)}|${esc(x.key)}" data-nm="${esc(x.name)}">${t("pr_confirm")}</button><button class="btn small" data-no="${esc(x.kind)}|${esc(x.key)}">${t("pr_ignore")}</button></span>` })).join("");
+  h += secH("pr_active", d.active.length, `<button class="btn" id="prNew">+ ${t("pr_new")}</button>`);
+  h += d.active.length ? d.active.map(x => orow({ attrs: `data-pid="${x.id}"`, sel: view.sel === x.id, icon: `<div class="dico">${ICON.projects}</div>`,
+    t1: esc(x.name), side: shortDate(x.last), t2: t("pr_n", { n: x.n }) + (x.kind === "code" && x.key !== x.name ? " · " + esc(x.key) : "") })).join("")
+    : `<div class="empty-sec">${t("pr_none")}</div>`;
+  $("#rows").innerHTML = h;
+  bindRows(".orow[data-pid]", el => openProject(+el.dataset.pid));
+  $$("[data-ok]").forEach(b => b.onclick = async () => { const [k, ...key] = b.dataset.ok.split("|"); const r = await api.project_confirm(k, key.join("|"), b.dataset.nm); projCache = null; loadOrg(true); if (r.ok) openProject(r.id); });
+  $$("[data-no]").forEach(b => b.onclick = async () => { const [k, ...key] = b.dataset.no.split("|"); await api.project_dismiss(k, key.join("|")); loadOrg(true); });
+  $("#prNew").onclick = () => nameForm(t("pr_name"), "", async name => { const r = await api.project_new(name); loadOrg(true); if (r.ok) openProject(r.id); });
+}
+function nameForm(title, val, done_) {
+  openModal(`<h3>${esc(title)}</h3><div class="field" style="margin-top:12px"><input id="nmIn" value="${esc(val)}"></div>
+    <div class="actions"><button class="btn" id="mCancel">${t("cancel")}</button><button class="btn primary" id="nmOk">OK</button></div>`);
+  const ok = async () => { const v = $("#nmIn").value.trim(); if (!v) return; closeModal(); await done_(v); };
+  $("#mCancel").onclick = closeModal; $("#nmOk").onclick = ok;
+  $("#nmIn").addEventListener("keydown", e => { if (e.key === "Enter") ok(); }); $("#nmIn").focus(); $("#nmIn").select();
+}
+async function openProject(id) {
+  view.sel = id; $$(".orow").forEach(r => r.classList.toggle("sel", +r.dataset.pid === id));
+  const r = await api.project(id); if (!r.ok) return toast(errText(r), true);
+  const p = r.project, re = () => openProject(id);
+  let h = `<h1>${esc(p.name)}</h1><div class="sub">${t("pr_n", { n: p.n })}${p.kind === "code" ? " · " + esc(p.key) : ""}
+    · <button class="link" id="prRen">${t("pr_rename")}</button> · <button class="link" id="prDel">${t("pr_delete")}</button></div>`;
+  if (p.dates.length) h += `<h3>${t("pr_dates")}</h3><div class="clist">${p.dates.map(x => citem(x.id, esc(x.phrase), esc(dayLabel(x.day, x.time)))).join("")}</div>`;
+  if (p.people.length) h += `<h3>${t("pr_people")}</h3><div class="pills">${p.people.map(x => `<span class="pill" data-addr="${esc(x.addr)}">${esc(x.name)}</span>`).join("")}</div>`;
+  if (p.docs.length) h += `<h3>${t("pc_docs")}</h3><div class="pills">${p.docs.map(x => `<span class="pill" data-doc="${esc(x.code)}">${esc(x.code)}${x.rev ? " " + esc(x.rev) : ""}</span>`).join("")}</div>`;
+  h += `<h3>${t("pc_conv")}</h3><div class="clist">${p.threads.map(x => citem(x.id, esc(x.subject || t("no_subject")), shortDate(x.date), esc(x.who || ""))).join("")}</div>`;
+  const c = showCard(h);
+  $$("[data-cid]", c).forEach(el => el.onclick = () => openFromCard(+el.dataset.cid, p.name, re));
+  $$("[data-addr]", c).forEach(el => el.onclick = () => { go({ kind: "people" }); openPerson(el.dataset.addr); });
+  $$("[data-doc]", c).forEach(el => el.onclick = () => openDoc(el.dataset.doc, { title: p.name, open: re }));
+  $("#prRen").onclick = () => nameForm(t("pr_rename"), p.name, async v => { await api.project_rename(id, v); projCache = null; loadOrg(true); openProject(id); });
+  $("#prDel").onclick = async () => { if (!confirm(t("pr_delete_q", { n: p.name }))) return; await api.project_delete(id); loadOrg(true); $("#cardView").hidden = true; $("#readerEmpty").hidden = false; };
+}
+
+// ---- Documenti
+function renderDocs(list) {
+  $("#rows").innerHTML = list.length ? list.map(x => orow({ attrs: `data-code="${esc(x.code)}"`, sel: view.sel === x.code, icon: `<div class="dico">${esc(x.code.split("-")[0])}</div>`,
+    t1: esc(x.code), side: shortDate(x.last), t2: [x.revs.length ? x.revs.map(esc).join(", ") : "", t("dc_seen", { n: x.n })].filter(Boolean).join(" · ") })).join("")
+    : `<div class="list-empty">${t("dc_none")}</div>`;
+  bindRows(".orow[data-code]", el => openDoc(el.dataset.code));
+}
+async function openDoc(code, from = null) {
+  if (view.kind === "docs") { view.sel = code; $$(".orow").forEach(r => r.classList.toggle("sel", r.dataset.code === code)); }
+  const r = await api.doc(code); if (!r.ok) return toast(errText(r), true);
+  const re = () => openDoc(code, from);
+  let h = (from ? `<button class="back-card link" id="docBack">${esc(t("back_to", { n: from.title }))}</button>` : "") +
+    `<h1>${esc(r.code)}</h1><div class="sub">${t("dc_seen", { n: r.items.length })}</div><div class="clist">` +
+    r.items.map(x => `<div class="it" data-cid="${x.id}"><span class="a">${x.rev ? `<span class="tag c-invito">${esc(x.rev)}</span> ` : ""}${esc(x.subject || t("no_subject"))}</span><span class="b">${shortDate(x.date)}</span>
+      <span class="c">${esc(x.who)}${x.files.map(f => ` · <button class="link" data-att="${f.id}">${esc(f.name)}</button>`).join("")}</span></div>`).join("") + `</div>`;
+  const c = showCard(h);
+  $$("[data-cid]", c).forEach(el => el.onclick = e => { if (e.target.closest("[data-att]")) return; openFromCard(+el.dataset.cid, r.code, re); });
+  $$("[data-att]", c).forEach(b => b.onclick = async e => { e.stopPropagation(); const x = await api.open_attachment(+b.dataset.att); if (!x.ok) toast(errText(x), true); });
+  if (from) $("#docBack").onclick = () => from.open();
+}
+
+// ---- tipo e commesse dell'email aperta
+let projCache = null;
+async function paintMsgTags(m) {
+  const box = $("#mTags");
+  if (!projCache) { const r = await api.projects(); projCache = r.ok ? r.active : []; }
+  const names = Object.fromEntries(projCache.map(p => [p.id, p.name]));
+  box.innerHTML = (m.cat ? `<button class="mt" id="mCat" title="${esc(t("mt_cat_title"))}\n${esc(m.rule || "")}">${catTag({ ...m, cat: m.cat }) || `<span class="tag c-${m.cat}">${t("cat_" + m.cat)}</span>`} ▾</button>` : "")
+    + (m.projects || []).map(id => `<button class="mt proj" data-pr="${id}">${esc(names[id] || "#" + id)}</button>`).join("")
+    + `<button class="mt" id="mProj">${t("mt_add_proj")}</button>`;
+  if ($("#mCat")) $("#mCat").onclick = () => correctForm(m);
+  $$("[data-pr]", box).forEach(b => b.onclick = () => { go({ kind: "projects" }); openProject(+b.dataset.pr); });
+  $("#mProj").onclick = () => projectForm(m);
+}
+function correctForm(m, preset) {
+  const dom = (m.from_addr || "").split("@")[1] || "";
+  const personal = ["gmail.com", "googlemail.com", "outlook.com", "outlook.it", "hotmail.com", "hotmail.it", "live.com", "live.it", "yahoo.com", "yahoo.it", "icloud.com", "me.com", "libero.it", "virgilio.it", "tiscali.it", "alice.it", "tim.it", "fastwebnet.it", "proton.me", "protonmail.com", "pm.me", "email.it", "inwind.it"].includes(dom);
+  let cat = preset || m.cat || "informativa", scope = "sender";
+  const cats = ["richiesta", "conversazione", "invito", "informativa", "notifica", "newsletter"];
+  const paint = () => {
+    openModal(`<h3>${t("cr_title")}</h3>${m.rule ? `<p class="sub">${esc(t("cr_why", { r: m.rule }))}</p>` : ""}
+      <div class="chips" style="border:0;padding:0 0 10px">${cats.map(c => `<button class="chip ${c === cat ? "on" : ""}" data-c="${c}">${t("cat_" + c)}</button>`).join("")}</div>
+      <div class="side-sec" style="margin:8px 0 6px">${t("cr_scope")}</div><div class="opts">
+      <button class="opt ${scope === "one" ? "on" : ""}" data-s="one">${t("cr_one")}</button>
+      <button class="opt ${scope === "sender" ? "on" : ""}" data-s="sender">${esc(t("cr_sender", { a: m.from_addr }))}</button>
+      ${personal ? "" : `<button class="opt ${scope === "domain" ? "on" : ""}" data-s="domain">${esc(t("cr_domain", { d: "@" + dom }))}</button>`}</div>
+      <div class="actions"><button class="btn" id="mCancel">${t("cancel")}</button><button class="btn primary" id="crOk">${t("cr_apply")}</button></div>`);
+    $$("[data-c]").forEach(b => b.onclick = () => { cat = b.dataset.c; paint(); });
+    $$("[data-s]").forEach(b => b.onclick = () => { scope = b.dataset.s; paint(); });
+    $("#mCancel").onclick = closeModal;
+    $("#crOk").onclick = async () => {
+      const r = await api.correct(m.id, cat, scope);
+      if (!r.ok) return toast(errText(r), true);
+      closeModal(); toast(t("cr_done", { n: r.changed })); scheduleOrg();
+    };
+  };
+  paint();
+}
+async function projectForm(m) {
+  const r = await api.projects(); if (!r.ok) return;
+  projCache = r.active;
+  const on = new Set(m.projects || []);
+  openModal(`<h3>${t("pa_title")}</h3><div class="opts">${r.active.map(p => `<button class="opt ${on.has(p.id) ? "on" : ""}" data-p="${p.id}">${on.has(p.id) ? "✓ " : ""}${esc(p.name)}<small>${t("pr_n", { n: p.n })}</small></button>`).join("")}</div>
+    <div class="grid2" style="grid-template-columns:1fr auto"><div class="field"><input id="paNew" placeholder="${esc(t("pa_new_ph"))}"></div><button class="btn" id="paAdd" style="margin-top:0">${t("pa_add")}</button></div>
+    <div class="actions"><button class="btn primary" id="mCancel">${t("close")}</button></div>`);
+  $("#mCancel").onclick = closeModal;
+  $$("[data-p]").forEach(b => b.onclick = async () => {
+    const id = +b.dataset.p, x = await api.project_assign(m.id, id, !on.has(id));
+    if (x.ok) { m.projects = x.projects; paintMsgTags(m); projectForm(m); }
+  });
+  $("#paAdd").onclick = async () => {
+    const name = $("#paNew").value.trim(); if (!name) return;
+    const x = await api.project_new(name); if (!x.ok) return toast(errText(x), true);
+    const y = await api.project_assign(m.id, x.id, true); if (y.ok) { m.projects = y.projects; projCache = null; paintMsgTags(m); projectForm(m); }
+  };
+}
 
 // ------------------------------------------------------------------ ricerca
 let qTimer = null;
@@ -400,7 +673,11 @@ function settingsForm() {
     <div class="side-sec" style="margin:18px 0 4px">${t("s_accounts")}</div>
     ${S.accounts.map(a => `<div class="set-acc" data-id="${a.id}"><input type="color" value="${esc(a.color)}"><div class="nm"><input value="${esc(a.name)}"><div class="ad">${esc(a.address)}</div>${photoNote(a)}</div>
       ${a.state === "reconnect" ? `<button class="btn" data-rc="${a.id}">${t("reconnect")}</button>` : ""}<button class="btn danger" data-rm="${a.id}">${t("remove")}</button></div>`).join("")}
+    <div class="side-sec" style="margin:18px 0 4px">${t("s_rules")}</div><div id="sRules"></div>
+    <div class="side-sec" style="margin:18px 0 4px">${t("s_backup")}</div><p class="note" style="margin:0 0 8px">${t("s_backup_d")}</p>
+    <div class="bk" id="sBk"></div>
     <div class="actions"><button class="btn primary" id="sClose">${t("close")}</button></div>`);
+  paintRules(); paintBackup();
   const save = async (k, v) => { const r = await api.set(k, v); if (r.ok) S.settings = r.settings; };
   $("#sLang").onchange = async e => { await save("lang", e.target.value); pickLang(); applyI18n(); settingsForm(); paintAccounts(); paintList(); paintSync(); };
   $("#sTheme").onchange = async e => { await save("theme", e.target.value); applyTheme(); };
@@ -426,6 +703,21 @@ function settingsForm() {
   $("#sClose").onclick = closeModal;
 }
 
+async function paintRules() {
+  const r = await api.rules_list(); const box = $("#sRules"); if (!box || !r.ok) return;
+  box.innerHTML = r.rules.length ? r.rules.map(x => `<div class="rule-row"><div class="r">${t("r_" + x.field)}: <b>${esc(x.value)}</b> → ${t("cat_" + x.cat)}</div>
+    <button class="btn small danger" data-rdel="${x.id}">${t("remove")}</button></div>`).join("") : `<p class="note" style="margin:0">${t("s_rules_none")}</p>`;
+  $$("[data-rdel]", box).forEach(b => b.onclick = async () => { await api.rule_delete(+b.dataset.rdel); paintRules(); scheduleOrg(); });
+}
+async function paintBackup() {
+  const r = await api.backup_info(); const box = $("#sBk"); if (!box || !r.ok) return;
+  const last = r.last && r.last.ts ? t("bk_last", { d: new Date(r.last.ts * 1000).toLocaleString(lang) }) : t("bk_never");
+  box.innerHTML = `${r.folder ? `<code title="${esc(r.folder)}">${esc(r.folder)}</code>` : ""}<button class="btn small" id="bkPick">${t("bk_pick")}</button>
+    ${r.folder ? `<button class="btn small" id="bkNow">${t("bk_now")}</button>` : ""}<span>${esc(last)}</span>`;
+  const done_ = x => { if (x.ok) { toast(t("bk_ok")); paintBackup(); } else if (x.code !== "cancelled") toast(t("bk_fail", { d: x.detail || x.code }), true); };
+  $("#bkPick").onclick = async () => done_(await api.backup_pick());
+  if ($("#bkNow")) $("#bkNow").onclick = async () => done_(await api.backup_now());
+}
 function photoNote(a) {
   if (a.kind !== "gmail_api" || !S.settings.sender_pics) return "";
   if (a.photos === "scope") return `<div class="photo-note">${t("ph_scope")} <button class="link" data-prc="${a.id}">${t("reconnect")}</button></div>`;
@@ -480,10 +772,10 @@ async function boot() {
   const r = await api.state();
   if (!r.ok) throw new Error(r.detail || r.code);
   S = r; pickLang(); applyTheme(); applyI18n();
-  $("#ver").textContent = "v" + S.version;
   showMax(S.max); buildGrips();
+  view = { kind: "today" };
   paintAccounts(); paintSync();
-  await loadList(false);
+  await loadOrg(false);
   if (!S.accounts.length) addAccount();
 }
 let booted = false;

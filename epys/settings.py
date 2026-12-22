@@ -6,7 +6,7 @@ import threading
 from pathlib import Path
 
 DEFAULTS = {"lang": "auto", "theme": "dark", "show_images": "never", "initial_limit": 1000,
-            "sidebar_w": 240, "list_w": 420, "sender_pics": True}
+            "sidebar_w": 240, "list_w": 420, "sender_pics": True, "backup_dir": ""}
 
 
 class Settings(dict):

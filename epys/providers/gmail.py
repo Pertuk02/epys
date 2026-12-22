@@ -19,8 +19,9 @@ from typing import Callable
 
 from epys.providers.base import AuthRevoked, Cancelled, Delta, Offline, Provider, ProviderError
 
-HIDDEN = {"UNREAD", "CHAT", "SPAM", "TRASH", "CATEGORY_PERSONAL", "CATEGORY_SOCIAL", "CATEGORY_PROMOTIONS",
-          "CATEGORY_UPDATES", "CATEGORY_FORUMS", "IMPORTANT", "YELLOW_STAR"}
+# Le categorie di Gmail (Promozioni, Social, Aggiornamenti, Forum) restano sull'email come indizio per le regole
+# della tappa 2; l'elenco delle cartelle le nasconde comunque (folders()).
+HIDDEN = {"UNREAD", "CHAT", "SPAM", "TRASH", "CATEGORY_PERSONAL", "IMPORTANT", "YELLOW_STAR"}
 SYSTEM_NAMES = {"INBOX": "Inbox", "SENT": "Sent", "DRAFT": "Drafts", "STARRED": "Starred"}
 GONE = {"SPAM", "TRASH"}
 
